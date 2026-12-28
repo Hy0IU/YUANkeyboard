@@ -287,6 +287,7 @@ static int serve(void) {
         device_refresh();
     }
     source_ok=!getenv("YK_NO_SOURCE") && codex_start(sessions,events[1]);
+    incoming(); // Apply startup events before the first status request.
     while (!stopping) {
         int64_t deadline=advance();
         int64_t wait=deadline-millis();

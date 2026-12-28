@@ -41,6 +41,7 @@ struct rollout {
     long born_nsec;
     off_t offset;
     bool baseline, ignored, skip_line, require_timestamp;
+    bool independent, recovering, partial_at_start;
 };
 
 // FSEvents can defer an append notification until the writer closes its fd.
@@ -223,10 +224,13 @@ static void metadata(struct rollout *file, struct span type, struct span payload
     struct span originator = member(payload, "originator");
     struct span source = member(payload, "source");
     struct span thread_source = member(payload, "thread_source");
+    // An independent desktop thread may have a parent turn. Internal workers
+    // still use a structured source or a separate thread_source and stay out.
+    file->independent = string_is(thread_source, "agent_created_thread");
     if (!string_is(type, "session_meta") || !string_is(originator, "Codex Desktop") ||
         (source.begin && *source.begin == '{') ||
         (thread_source.begin && !literal(thread_source, "null") &&
-         !string_is(thread_source, "user")) ||
+         !string_is(thread_source, "user") && !file->independent) ||
         !read_id(member(payload, "id"), id)) {
         file->ignored = true;
         return;
@@ -298,6 +302,7 @@ static bool reply_call(struct span text, char call[ID_MAX + 1])
         memcmp(text.begin, "\"" REPLY_TAG, sizeof REPLY_TAG)) return false;
     char body[MAX_STRING], tuple[MAX_STRING];
     struct span msg = unquote(text, body);
+    if (!msg.begin || msg.end - msg.begin < (ptrdiff_t)sizeof REPLY_TAG) return false;
     const char *p = skip_space(msg.begin + sizeof REPLY_TAG - 1, msg.end);
     if (p == msg.end || *p++ != '[') return false;
     // Desktop submits all questions from a call together, with the same call ID.
@@ -389,13 +394,13 @@ static void consume_line(struct rollout *file, const char *line, size_t len, boo
     struct span at = member(object, "timestamp");
     uint64_t stamp = at.begin && *at.begin == '"' ?
         timestamp(at.begin + 1, (size_t)(at.end - at.begin) - 2) : 0;
-    if ((!stamp && file->require_timestamp) ||
-        (stamp && (stamp < watch.timestamp || stamp < s->timestamp))) return;
+    if ((!stamp && file->require_timestamp) || (stamp && stamp < s->timestamp) ||
+        (!file->recovering && !file->partial_at_start && stamp && stamp < watch.timestamp)) return;
 
     struct span kind = member(payload, "type");
     if (string_is(type, "response_item")) {
         // A fresh async question can precede the first item_completed after startup.
-        if (s->state == IDLE && stamp && string_is(kind, "function_call")) {
+        if (!file->recovering && s->state == IDLE && stamp && string_is(kind, "function_call")) {
             response(s, payload, kind);
             if (s->pending) {
                 s->owner = file;
@@ -410,18 +415,22 @@ static void consume_line(struct rollout *file, const char *line, size_t len, boo
     if (!string_is(type, "event_msg")) return;
     char turn[ID_MAX + 1], root[ID_MAX + 1];
     read_id(member(payload, "turn_id"), turn);
-    if (read_id(member(payload, "root_turn_id"), root)) {
-        if (*turn && strcmp(turn, root)) return;
-        if (!*turn) strcpy(turn, root);
+    struct span thread = member(payload, "thread_id");
+    if (thread.begin && !literal(thread, "null") && !string_is(thread, s->id)) return;
+    if (!file->independent) {
+        if (read_id(member(payload, "root_turn_id"), root)) {
+            if (*turn && strcmp(turn, root)) return;
+            if (!*turn) strcpy(turn, root);
+        }
+        struct span attribution = member(payload, "turn_attribution");
+        struct span parent = member(attribution, "parent_turn_id");
+        if (parent.begin && !literal(parent, "null")) return;
     }
-    struct span attribution = member(payload, "turn_attribution");
-    struct span parent = member(attribution, "parent_turn_id");
-    if (parent.begin && !literal(parent, "null")) return;
 
-    // A desktop task may already be running when the service is enabled.
-    // Only infer it from fresh activity in the same root thread.
-    bool resumed = s->state == IDLE && *turn && stamp &&
-        string_is(kind, "item_completed") && string_is(member(payload, "thread_id"), s->id);
+    // A fresh item can resume an active session. Historical items alone
+    // cannot establish a live task when restoring the startup snapshot.
+    bool resumed = !file->recovering && s->state == IDLE && *turn && stamp &&
+        string_is(kind, "item_completed") && string_is(thread, s->id);
     if (resumed || string_is(kind, "task_started")) {
         if (*turn && !strcmp(s->turn, turn)) return;
         s->owner = file;
@@ -486,6 +495,7 @@ static off_t read_lines(struct rollout *file, int fd, off_t position, off_t size
                 complete = position + i + 1;
                 if (!overflow && !in_string) consume_line(file, line, used, header);
                 file->skip_line = false;
+                if (!header) file->partial_at_start = false;
                 if (header || file->ignored) return complete;
                 used = 0;
                 in_string = escaped = elided = overflow = false;
@@ -612,6 +622,59 @@ static void track(const char *path, struct rollout *file, struct timespec modifi
     if (!baseline) subscribe_file(slot);
 }
 
+// Read the tail of an existing rollout only at startup. Expand backwards
+// until a task boundary is found. The parser buffers at most one record and
+// no events are published until all files for the same thread are reconciled.
+static void restore_thread(struct write_watch *w)
+{
+    struct rollout *file = w->file;
+    if (!file->baseline || !file->offset) return;
+    int fd = open(w->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) || st.st_dev != file->dev || st.st_ino != file->ino ||
+        st.st_size < file->offset) goto done;
+    off_t header = read_lines(file, fd, 0, file->offset, true);
+    if (!header || !file->session || file->ignored || header == file->offset) goto done;
+
+    struct session *live = file->session;
+    struct session candidate = {0};
+    strcpy(candidate.id, live->id);
+    file->session = &candidate;
+    file->recovering = true;
+    off_t span = 64 * 1024, length = file->offset - header;
+    off_t complete;
+    for (;;) {
+        off_t start = span >= length ? header : file->offset - span;
+        file->skip_line = start != header;
+        complete = read_lines(file, fd, start, file->offset, false);
+        if (candidate.state != IDLE || start == header) break;
+        span = span > length / 2 ? length : span * 2;
+    }
+    file->session = live;
+    file->recovering = false;
+    // Retry an incomplete last line when the writer finishes it.
+    file->partial_at_start = complete < file->offset;
+    file->offset = complete;
+    file->baseline = false;
+    file->skip_line = false;
+    // A newer completed turn suppresses an older waiting turn without
+    // replaying completion/error lights, even across edited rollout files.
+    if (candidate.state != IDLE && candidate.timestamp >= live->timestamp) {
+        if (candidate.state != RUNNING && candidate.state != WAITING) {
+            candidate.state = IDLE;
+            candidate.dirty = false;
+        }
+        clear_questions(live);
+        candidate.next = live->next;
+        *live = candidate;
+    } else {
+        clear_questions(&candidate);
+    }
+done:
+    close(fd);
+}
+
 static void update_file(const char *path, const struct stat *initial_stat, bool baseline)
 {
     const char *slash = strrchr(path, '/');
@@ -640,7 +703,7 @@ static void update_file(const char *path, const struct stat *initial_stat, bool 
     if (fstat(fd, &st) != 0 || st.st_dev != r->dev || st.st_ino != r->ino) goto done;
     if (st.st_size < r->offset) {
         r->offset = 0;
-        r->baseline = r->ignored = r->skip_line = false;
+        r->baseline = r->ignored = r->skip_line = r->partial_at_start = false;
         r->session = NULL;
         r->require_timestamp = true;
     }
@@ -817,7 +880,11 @@ bool codex_start(const char *sessions_path, int fd)
             struct write_watch *w = watch.writes+i;
             if (!w->path) continue;
             subscribe_file(w);
-            update_file(w->path, NULL, false);
+            restore_thread(w);
+        }
+        for (size_t i = 0; i < WRITE_WATCHES; i++) {
+            struct write_watch *w = watch.writes+i;
+            if (w->path) update_file(w->path, NULL, false);
         }
         flush(NULL);
     });

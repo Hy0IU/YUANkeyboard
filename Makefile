@@ -36,6 +36,7 @@ test: build/yk-core
 	python3 tests/service.py build/yk-core
 	python3 tests/codex.py
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/integration.py build/yk-core
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/threads.py build/yk-core
 
 build/read: em60-read.c em60-hid.h | build
 	clang $(CFLAGS) em60-read.c -framework CoreFoundation -framework IOKit -o $@
