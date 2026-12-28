@@ -31,6 +31,18 @@ import Foundation
         Client.closePreview()
         let final=await status()
         precondition(final?.preview==false)
+        let names: [String:String] = await withCheckedContinuation { continuation in
+            Client.titles(["a","b","missing"]) { continuation.resume(returning:$0) }
+        }
+        precondition(names == ["a":"显示名称","b":"标题"])
+        let running = await send("event a running")
+        let armed = await send("arm a")
+        let before = await status()
+        precondition(running && armed && before?.sessions.first?.priority == "armed")
+        let done = await send("event a done")
+        let pinned = await status()
+        precondition(done && pinned?.active=="pinned" && pinned?.sessions.first?.priority=="held")
+        precondition(Session(id:"01234567890123456789",state:"idle").shortID=="01234567…56789")
         print("Swift settings ↔ bundled C service passed")
     }
 }

@@ -4,12 +4,14 @@
 #include <stdint.h>
 #define MAX_SESSIONS 96
 #define ID_LEN 80
-enum State { IDLE, UNREAD, RUNNING, DONE, ERROR_UNREAD, ERROR_NEW, WAITING, STATE_COUNT };
+enum State { IDLE, UNREAD, RUNNING, DONE, ERROR_UNREAD, ERROR_NEW, WAITING, PINNED, STATE_COUNT };
+enum Priority { NORMAL, ARMED, HELD };
 typedef struct { int hue, sat, brightness, speed, seconds, dim; } Light;
 typedef struct {
     char id[ID_LEN+1], turn[ID_LEN+1];
     enum State state;
     int64_t since;
+    enum Priority priority;
 } Session;
 typedef struct {
     Session sessions[MAX_SESSIONS];
@@ -26,6 +28,7 @@ extern const enum State keys[];
 void model_init(Model *m);
 bool valid_id(const char *id);
 bool model_event(Model *m, const char *id, const char *name, const char *turn, int64_t now);
+bool model_priority(Model *m,const char *id,enum Priority expected,enum Priority next);
 bool model_ack(Model *m, const char *id);
 bool parse_lights(const char *input, Light *lights, int count);
 enum State model_active(const Model *m);

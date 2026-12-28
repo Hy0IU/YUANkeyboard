@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -88,6 +89,45 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
         expect("running", user="running")
         append(normal, event("turn_aborted", "parent"))
         expect("idle")
+        # A message from another thread can start a turn in an existing user thread.
+        append(normal, line("event_msg", type="task_started", turn_id="handoff",
+                            root_turn_id="sender", turn_attribution={
+                                "turn_trigger":"app_tool_send_message","parent_turn_id":"sender"}),
+               ask_async("handoff-question"), receipt("handoff-question"))
+        expect("waiting", user="waiting")
+        stop()
+        run("start")
+        expect("waiting", user="waiting")
+        append(normal, reply("handoff-question"))
+        expect("running", user="running")
+        append(normal, branch("turn_aborted","handoff"))
+        expect("idle")
+        # A preset belongs to one turn, even if it completed while offline.
+        append(normal, event("task_started","saved"))
+        expect("running", user="running")
+        run("ctl","arm user")
+        stop()
+        append(normal, event("task_complete","saved"))
+        run("start")
+        expect("pinned", user="idle")
+        append(normal, event("task_started","later"))
+        expect("pinned", user="running")
+        with sqlite3.connect(Path(root)/"state_5.sqlite") as db:
+            db.execute("CREATE TABLE threads(id TEXT, title TEXT)")
+            db.execute("INSERT INTO threads VALUES('user','Session')")
+        run("ctl","mock-click Session")
+        expect("running", user="running")
+        run("ctl","arm user")
+        stop()
+        append(normal, event("turn_aborted","later"), event("task_started","replacement"))
+        run("start")
+        expect("running", user="running")
+        assert not json.loads(run("ctl","status"))["sessions"][0].get("priority")
+        run("ctl","arm user")
+        append(normal, event("task_complete","replacement"), event("task_started","new"))
+        expect("pinned", user="running")
+        run("ctl","mock-click Session")
+        expect("running", user="running")
     finally:
         if (home/"yk.sock").exists():
             stop()

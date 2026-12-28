@@ -60,7 +60,7 @@ def main():
                         str(ROOT / "core/codex.c"), "-framework", "CoreServices",
                         "-framework", "CoreFoundation", "-o", str(library)], check=True)
         codex = ctypes.CDLL(str(library))
-        codex.codex_start.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        codex.codex_start.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
         codex.codex_start.restype = ctypes.c_bool
         codex.codex_stop.restype = None
 
@@ -89,11 +89,11 @@ def main():
             assert result.decode() == value, (result, value)
 
         try:
-            assert codex.codex_start(os.fsencode(sessions), write_fd)
+            assert codex.codex_start(os.fsencode(sessions), write_fd, None)
             expect()
             with old.open("ab", buffering=0) as writer:
                 writer.write(event("task_started", "resumed"))
-                expect("event editor running")
+                expect("event editor running resumed")
             append(old, event("task_complete", "resumed", last_agent_message="a" * 120000))
             expect("event editor done resumed")
 
@@ -105,7 +105,7 @@ def main():
                 writer.write(meta("editor", thread_source="user") + running[:40])
                 expect()
                 writer.write(running[40:])
-                expect("event editor running")
+                expect("event editor running edited")
 
             child = new / "rollout-other.jsonl"
             append(child, meta("child", source={"subagent": {}}, thread_source="subagent"),
@@ -123,9 +123,9 @@ def main():
             append(edited, line("response_item", type="function_call",
                                 namespace="message_user", name="request_user_input",
                                 call_id="question", arguments='{"questions":[]}'))
-            expect("event editor waiting")
+            expect("event editor waiting edited")
             append(edited, line("response_item", type="function_call_output", call_id="question"))
-            expect("event editor running")
+            expect("event editor running edited")
             append(edited, event("turn_aborted", "edited", reason="interrupted"))
             expect("event editor cancel")
             append(edited, event("task_complete", "edited"))
@@ -134,7 +134,7 @@ def main():
             # The delivery acknowledgement can arrive in the same write as the request.
             append(edited, event("task_started", "async", collaboration_mode_kind="default"),
                    ask_async("one"), receipt("one"))
-            expect("event editor waiting")
+            expect("event editor waiting async")
             append(edited, event("item_completed", "async", thread_id="editor"),
                    line("response_item", type="message", role="user",
                         content=[{"type":"input_text", "text":"one"}]),
@@ -147,33 +147,33 @@ def main():
             append(edited, answer[:2048])
             expect()
             append(edited, answer[2048:])
-            expect("event editor running")
+            expect("event editor running async")
             append(edited, ask_async("rejected"), receipt("rejected", False))
             expect()
             append(edited, ask_async("unfinished"))
-            expect("event editor waiting")
+            expect("event editor waiting async")
             append(edited, event("task_complete", "async"))
             expect("event editor done async")
             append(edited, event("task_started", "next"), ask_async("new"), receipt("new"))
-            expect("event editor waiting")
+            expect("event editor waiting next")
             append(edited, reply("unfinished"))
             expect()
             append(edited, event("turn_aborted", "next", reason="interrupted"))
             expect("event editor cancel")
             append(edited, event("task_started", "mixed", collaboration_mode_kind="plan"),
                    ask_async("async-question"), receipt("async-question"))
-            expect("event editor waiting")
+            expect("event editor waiting mixed")
             append(edited, line("response_item", type="function_call", name="request_user_input",
                                 call_id="sync-question"), reply("async-question", size=2))
             expect()
             append(edited, line("response_item", type="function_call_output", call_id="sync-question"))
-            expect("event editor running")
+            expect("event editor running mixed")
 
             append(edited, event("turn_aborted", "mixed", reason="interrupted"))
             expect("event editor cancel")
 
             append(edited, event("task_started", "failed"))
-            expect("event editor running")
+            expect("event editor running failed")
             append(edited, event("error", "failed", message="Temporary network failure"))
             expect()
             append(edited, event("task_complete", "failed", error={"message": "Failed"}))
@@ -182,7 +182,7 @@ def main():
             expect()
 
             codex.codex_stop()
-            assert codex.codex_start(os.fsencode(sessions), write_fd)
+            assert codex.codex_start(os.fsencode(sessions), write_fd, None)
             expect()
             # First new record after enabling the watcher can itself be a question.
             append(old, ask_async("restart"), receipt("restart"))
@@ -190,11 +190,11 @@ def main():
             append(old, reply("restart"))
             expect("event editor running")
             codex.codex_stop()
-            assert codex.codex_start(os.fsencode(sessions), write_fd)
+            assert codex.codex_start(os.fsencode(sessions), write_fd, None)
             append(edited, event("item_completed", "active-on-restart", thread_id="other"))
             expect()
             append(edited, event("item_completed", "active-on-restart", thread_id="editor"))
-            expect("event editor running")
+            expect("event editor running active-on-restart")
             append(edited, event("task_complete", "active-on-restart"))
             expect("event editor done active-on-restart")
 
@@ -210,7 +210,7 @@ def main():
             time.sleep(0.5)
             while filled:
                 filled -= len(os.read(read_fd, min(4096, filled)))
-            expect("event editor running")
+            expect("event editor running backpressure")
         finally:
             codex.codex_stop()
             os.close(read_fd)

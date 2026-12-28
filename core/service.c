@@ -1,6 +1,7 @@
 #include "state.h"
 #include "device.h"
 #include "codex.h"
+#include "sidebar.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -79,6 +80,65 @@ static bool save_settings(const char *args) {
     return true;
 }
 
+// Only session/turn IDs and priority flags are persisted, never titles or content.
+static bool save_priorities(void) {
+    char tmp[]="priority.XXXXXX";
+    int fd=mkstemp(tmp);
+    if (fd<0) return false;
+    bool ok=true;
+    for (size_t i=0;i<model.count && ok;i++) {
+        const Session *s=model.sessions+i;
+        if (s->priority==HELD) ok=dprintf(fd,"H %s\n",s->id)>0;
+        if (s->priority==ARMED) ok=dprintf(fd,"A %s %s\n",s->id,s->turn)>0;
+    }
+    if (ok) ok=!fsync(fd);
+    if (close(fd) || !ok || rename(tmp,"priority.conf")) {unlink(tmp);return false;}
+    return true;
+}
+
+static enum Priority priority_for(const char *id) {
+    for (size_t i=0;i<model.count;i++)
+        if (!strcmp(model.sessions[i].id,id)) return model.sessions[i].priority;
+    return NORMAL;
+}
+
+static void load_priorities(void) {
+    FILE *f=fopen("priority.conf","r");
+    if (!f) return;
+    char data[2*ID_LEN+6];
+    while (model.count<MAX_SESSIONS && fgets(data,sizeof data,f)) {
+        data[strcspn(data,"\n")]=0;
+        if (strlen(data)<3) continue;
+        char *turn=data+2;
+        const char *id=strsep(&turn," ");
+        if (turn && *turn && !valid_id(turn)) continue;
+        if ((data[0]!='H' && data[0]!='A') || data[1]!=' ' || !valid_id(id) ||
+            priority_for(id)!=NORMAL) continue;
+        Session *s=model.sessions+model.count++;
+        *s=(Session){.priority=data[0]=='H'?HELD:ARMED};
+        strcpy(s->id,id);
+        if (turn) strcpy(s->turn,turn);
+    }
+    fclose(f);
+}
+
+static bool restore_completion(const char *id,const char *turn) {
+    if (!*turn) return false;
+    for (size_t i=0;i<model.count;i++) {
+        const Session *s=model.sessions+i;
+        if (s->priority==ARMED && !strcmp(s->id,id) && !strcmp(s->turn,turn)) return true;
+    }
+    return false;
+}
+
+static bool priority_change(const char *id,enum Priority from,enum Priority to) {
+    Model before=model;
+    if (!model_priority(&model,id,from,to)) return false;
+    if (save_priorities()) return true;
+    model=before;
+    return false;
+}
+
 static bool subscribe(int fd,int16_t filter,uint32_t flags) {
     struct kevent change;
     EV_SET(&change,fd,filter,EV_ADD|EV_CLEAR,flags,0,NULL);
@@ -152,6 +212,7 @@ static int64_t advance(void) {
     }
     int64_t deadline=model_tick(&model,now);
     receipts(now);
+    if (!simulated) sidebar_watch(model_active(&model)==PINNED,db,events[1]);
     render(now);
     return deadline<read_at?deadline:read_at;
 }
@@ -164,10 +225,20 @@ static void status(FILE *f) {
         fprintf(f,"%s\"%s\":{\"hue\":%d,\"sat\":%d,\"brightness\":%d,\"speed\":%d,\"seconds\":%d,\"dim\":%d}",
             i?",":"",states[keys[i]],l.hue,l.sat,l.brightness,l.speed,l.seconds,l.dim);
     }
-    fputs("},\"sessions\":[",f);
+    const char *sidebar=sidebar_status();
+    if (!simulated && model_active(&model)!=PINNED) {
+        for (size_t i=0;i<model.count;i++) {
+            if (model.sessions[i].priority!=ARMED) continue;
+            if (!sidebar_permitted()) sidebar="denied";
+            break;
+        }
+    }
+    fprintf(f,"},\"sidebar\":\"%s\",\"sessions\":[",sidebar);
     for (size_t i=0;i<model.count;i++) {
         Session *s=model.sessions+i;
-        fprintf(f,"%s{\"id\":\"%s\",\"state\":\"%s\"}",i?",":"",s->id,states[s->state]);
+        fprintf(f,"%s{\"id\":\"%s\",\"state\":\"%s\"",i?",":"",s->id,states[s->state]);
+        if (s->priority!=NORMAL) fprintf(f,",\"priority\":\"%s\"",s->priority==HELD?"held":"armed");
+        fputc('}',f);
     }
     fputs("]}\n",f);
 }
@@ -178,7 +249,16 @@ static bool command(char *line) {
         const char *id=strsep(&cursor," ");
         const char *state=strsep(&cursor," ");
         if (!state) return false;
-        return model_event(&model,id,state,cursor,millis());
+        enum Priority before=priority_for(id);
+        if (!model_event(&model,id,state,cursor,millis())) return false;
+        if (priority_for(id)!=before) return save_priorities();
+        return true;
+    }
+    if (!strcmp(op,"arm") && cursor) return priority_change(cursor,NORMAL,ARMED);
+    if (!strcmp(op,"disarm") && cursor) return priority_change(cursor,ARMED,NORMAL);
+    if (simulated && !strcmp(op,"mock-click") && cursor) {
+        char id[ID_LEN+1];
+        return sidebar_resolve(db,cursor,id) && priority_change(id,HELD,NORMAL);
     }
     if (!strcmp(op,"ack") && cursor) return model_ack(&model,cursor);
     if (!strcmp(op,"save") && cursor) return save_settings(cursor);
@@ -255,6 +335,7 @@ static void incoming(void) {
             partial[used]=0;used=0;
             if (!strcmp(partial,"device") && !simulated) {device_refresh();reset_output=true;}
             else if (!strncmp(partial,"event ",6)) command(partial);
+            else if (!strncmp(partial,"clicked ",8)) priority_change(partial+8,HELD,NORMAL);
         }
     }
 }
@@ -266,6 +347,7 @@ static int serve(void) {
     int lock=open("lock",O_CREAT|O_RDWR|O_NOFOLLOW,0600);
     if (lock<0 || flock(lock,LOCK_EX|LOCK_NB)) return 1;
     load_settings();
+    load_priorities();
     queue=kqueue();
     listener=socket(AF_UNIX,SOCK_STREAM,0);
     if (queue<0 || listener<0 || pipe(events)) return 1;
@@ -286,8 +368,15 @@ static int serve(void) {
         if (!device_start(events[1])) return 1;
         device_refresh();
     }
-    source_ok=!getenv("YK_NO_SOURCE") && codex_start(sessions,events[1]);
+    source_ok=!getenv("YK_NO_SOURCE") && codex_start(sessions,events[1],restore_completion);
     incoming(); // Apply startup events before the first status request.
+    if (source_ok) {
+        // Never carry an unconfirmed, stale arm into a future turn.
+        for (size_t i=model.count;i--;) {
+            const Session *s=model.sessions+i;
+            if (s->priority==ARMED && s->state==IDLE) priority_change(s->id,ARMED,NORMAL);
+        }
+    }
     while (!stopping) {
         int64_t deadline=advance();
         int64_t wait=deadline-millis();
@@ -316,7 +405,7 @@ static int serve(void) {
     }
     close(listener);
     unlink(addr.sun_path);
-    if (!simulated) device_stop();
+    if (!simulated) {sidebar_watch(false,db,events[1]);device_stop();}
     if (source_ok) codex_stop();
     return 0;
 }
@@ -379,7 +468,7 @@ int main(int argc,char **argv) {
     if (dprintf(fd,"%s\n",text)<0) {close(fd);return 1;}
     FILE *in=fdopen(fd,"r");
     if (!in) {close(fd);return 1;}
-    char result[16384];
+    char result[32768];
     bool ok=fgets(result,sizeof(result),in) && strchr(result,'\n');
     fclose(in);
     if (!ok) return 1;

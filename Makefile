@@ -2,7 +2,7 @@ APP := build/YUANkeyboard.app
 AGENT := app.yuankeyboard.background.plist
 BIN := $(APP)/Contents/MacOS
 CFLAGS := -Os -Wall -Wextra -Werror -fblocks
-FRAMEWORKS := -framework CoreFoundation -framework IOKit -framework CoreServices -lsqlite3
+FRAMEWORKS := -framework CoreFoundation -framework IOKit -framework CoreServices -framework ApplicationServices -lsqlite3
 .PHONY: all app test
 all: app
 build:

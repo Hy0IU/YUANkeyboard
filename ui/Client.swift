@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 struct Light: Equatable, Codable {
     var hue: Int
@@ -15,8 +16,12 @@ struct Light: Equatable, Codable {
 struct Session: Codable, Equatable {
     let id: String
     let state: String
+    var priority: String? = nil
+    var shortID: String {
+        id.count > 15 ? String(id.prefix(8)) + "…" + String(id.suffix(5)) : id
+    }
 }
-struct Snapshot: Codable {
+struct Snapshot: Codable, Equatable {
     var device: String
     var paused: Bool
     var active: String
@@ -24,6 +29,7 @@ struct Snapshot: Codable {
     var lights: [String:Light]
     var sessions: [Session]
     var preview: Bool
+    var sidebar: String? = nil
 }
 
 // The helper handles the private socket and duplicate-process protection.
@@ -56,6 +62,40 @@ struct Snapshot: Codable {
             DispatchQueue.main.async { reply(value) }
         }
     }
+    // Read only the displayed rows, on demand and off the main thread.
+    static func titles(_ ids: [String], _ reply: @escaping ([String:String]) -> Void) {
+        queue.async {
+            let values = readTitles(ids)
+            DispatchQueue.main.async { reply(values) }
+        }
+    }
+
+    private nonisolated static func readTitles(_ ids: [String]) -> [String:String] {
+        guard !ids.isEmpty else { return [:] }
+        let root = ProcessInfo.processInfo.environment["CODEX_HOME"] ?? ""
+        let base = root.isEmpty ? NSHomeDirectory() + "/.codex" : root
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(base + "/state_5.sqlite", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK
+        else { return [:] }
+        var query: OpaquePointer?
+        defer { sqlite3_finalize(query) }
+        let sql = "SELECT coalesce(nullif(trim(name),''),title) FROM threads WHERE id=?1"
+        guard sqlite3_prepare_v2(db, sql, -1, &query, nil) == SQLITE_OK ||
+              sqlite3_prepare_v2(db, "SELECT title FROM threads WHERE id=?1", -1, &query, nil) == SQLITE_OK
+        else { return [:] }
+        var result: [String:String] = [:]
+        for id in ids {
+            defer { sqlite3_reset(query) }
+            guard sqlite3_bind_text(query, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK,
+                  sqlite3_step(query) == SQLITE_ROW, let raw = sqlite3_column_text(query, 0) else { continue }
+            let name = String(cString: raw).split(whereSeparator: { $0.isNewline }).joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { result[id] = String(name.prefix(160)) }
+        }
+        return result
+    }
+
     static func command(_ line: String, _ reply: @escaping (Bool) -> Void) {
         queue.async {
             let ok = invoke(line) != nil

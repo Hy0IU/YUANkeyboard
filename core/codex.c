@@ -238,6 +238,8 @@ static void metadata(struct rollout *file, struct span type, struct span payload
     file->session = session_for(id);
 }
 
+static void flush(void *unused);
+
 static void set_state(struct session *s, enum state state)
 {
     if (s->state == state && s->state <= WAITING) return;
@@ -403,6 +405,7 @@ static void consume_line(struct rollout *file, const char *line, size_t len, boo
         if (!file->recovering && s->state == IDLE && stamp && string_is(kind, "function_call")) {
             response(s, payload, kind);
             if (s->pending) {
+                s->turn[0] = 0;
                 s->owner = file;
                 s->timestamp = stamp;
             }
@@ -417,12 +420,16 @@ static void consume_line(struct rollout *file, const char *line, size_t len, boo
     read_id(member(payload, "turn_id"), turn);
     struct span thread = member(payload, "thread_id");
     if (thread.begin && !literal(thread, "null") && !string_is(thread, s->id)) return;
-    if (!file->independent) {
+    // A cross-thread handoff starts a real turn in the receiving desktop thread.
+    // Later records may omit its trigger but retain the sender's root ID.
+    struct span attribution = member(payload, "turn_attribution");
+    bool handoff = string_is(member(attribution, "turn_trigger"), "app_tool_send_message");
+    bool current = *turn && s->owner == file && !strcmp(turn, s->turn);
+    if (!file->independent && !handoff && !current) {
         if (read_id(member(payload, "root_turn_id"), root)) {
             if (*turn && strcmp(turn, root)) return;
             if (!*turn) strcpy(turn, root);
         }
-        struct span attribution = member(payload, "turn_attribution");
         struct span parent = member(attribution, "parent_turn_id");
         if (parent.begin && !literal(parent, "null")) return;
     }
@@ -433,6 +440,10 @@ static void consume_line(struct rollout *file, const char *line, size_t len, boo
         string_is(kind, "item_completed") && string_is(thread, s->id);
     if (resumed || string_is(kind, "task_started")) {
         if (*turn && !strcmp(s->turn, turn)) return;
+        // Preserve a just-finished turn if the same write starts another.
+        if (!file->recovering && s->dirty && s->state >= DONE) flush(NULL);
+        s->sent = IDLE;
+        s->dirty = true;
         s->owner = file;
         strcpy(s->turn, turn);
         clear_questions(s);
@@ -625,7 +636,7 @@ static void track(const char *path, struct rollout *file, struct timespec modifi
 // Read the tail of an existing rollout only at startup. Expand backwards
 // until a task boundary is found. The parser buffers at most one record and
 // no events are published until all files for the same thread are reconciled.
-static void restore_thread(struct write_watch *w)
+static void restore_thread(struct write_watch *w, codex_restore_fn restore)
 {
     struct rollout *file = w->file;
     if (!file->baseline || !file->offset) return;
@@ -661,7 +672,8 @@ static void restore_thread(struct write_watch *w)
     // A newer completed turn suppresses an older waiting turn without
     // replaying completion/error lights, even across edited rollout files.
     if (candidate.state != IDLE && candidate.timestamp >= live->timestamp) {
-        if (candidate.state != RUNNING && candidate.state != WAITING) {
+        if (candidate.state != RUNNING && candidate.state != WAITING &&
+            !(candidate.state == DONE && restore && restore(candidate.id, candidate.turn))) {
             candidate.state = IDLE;
             candidate.dirty = false;
         }
@@ -757,7 +769,7 @@ static void flush(void *unused)
         }
 
         char buffer[2 * ID_MAX + 24];
-        bool has_turn = (s->state == DONE || s->state == ERROR) && s->turn[0];
+        bool has_turn = s->state != CANCEL && s->turn[0];
         int len = snprintf(buffer, sizeof buffer, "event %s %s%s%s\n", s->id, names[s->state],
                            has_turn ? " " : "", has_turn ? s->turn : "");
         ssize_t written;
@@ -842,7 +854,7 @@ void codex_stop(void)
     memset(&watch, 0, sizeof watch);
 }
 
-bool codex_start(const char *sessions_path, int fd)
+bool codex_start(const char *sessions_path, int fd, codex_restore_fn restore)
 {
     if (watch.queue || !sessions_path || fd < 0) return false;
 
@@ -880,7 +892,7 @@ bool codex_start(const char *sessions_path, int fd)
             struct write_watch *w = watch.writes+i;
             if (!w->path) continue;
             subscribe_file(w);
-            restore_thread(w);
+            restore_thread(w, restore);
         }
         for (size_t i = 0; i < WRITE_WATCHES; i++) {
             struct write_watch *w = watch.writes+i;

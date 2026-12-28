@@ -72,6 +72,56 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
             send(s,False)
         stop()
         assert start()!=pid and status()['lights']==config
+        db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY, name TEXT, title TEXT, archived INTEGER)")
+        db.executemany("INSERT INTO threads VALUES(?,?,?,?)", [
+            ("s","重要会话","initial question",0), ("t",None,"另一个会话",0),
+            ("u","重名","title",0), ("v","重名","title",0), ("old","重要会话","title",1)])
+        db.commit()
+        send("event s running")
+        send("arm s")
+        send("disarm s")
+        send("arm s")
+        send("event t waiting")
+        send("event u waiting")
+        send("arm u")
+        send("event x error")
+        send("event y done")
+        send("event s done turn")
+        assert status()["active"]=="pinned"
+        send("disarm s",False)
+        send("mock-click 另一个会话",False)
+        send("mock-click initial question",False)
+        send("clicked s",False)
+        # An already matching read receipt must not release a held completion.
+        time.sleep(1.3)
+        assert status()["active"]=="pinned"
+        send("ack all")
+        assert status()["active"]=="pinned"
+        send("mock-click 重要会话")
+        assert status()["active"]=="waiting"
+        send("event u done")
+        send("mock-click 重名",False)
+        send("arm t")
+        send("event t done")
+        send("ack u")
+        send("event t running")
+        send("event t cancel")
+        assert status()["active"]=="pinned"
+        assert sorted((home/"priority.conf").read_text().splitlines())==["H t","H u"]
+        stop()
+        start()
+        assert status()["active"]=="pinned"
+        send("mock-click 另一个会话")
+        assert status()["active"]=="pinned"
+        db.execute("UPDATE threads SET name='已改名' WHERE id='u'")
+        db.commit()
+        send("mock-click 重名",False)
+        send("mock-click 已改名")
+        assert status()["active"]=="idle" and not status()["sessions"]
+        stop()
+        start()
+        assert status()["active"]=="idle"
+        print("Priority clicks, duplicate names, restart, read receipts and concurrent sessions passed")
         print("service, settings, read-receipt matching, pause, preview and restart passed")
     finally:
         if (home/'yk.sock').exists(): stop()

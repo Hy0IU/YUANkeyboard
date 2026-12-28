@@ -26,6 +26,7 @@ private struct LightState {
         switch key {
         case "running": LightState(name: "执行中", symbol: "waveform", tone: accent)
         case "waiting": LightState(name: "等待交互", symbol: "hourglass", tone: .systemOrange)
+        case "pinned": LightState(name: "重要会话已完成", symbol: "pin.fill", tone: .systemGreen)
         case "done": LightState(name: "执行完成", symbol: "checkmark.circle", tone: .systemGreen)
         case "unread": LightState(name: "完成待查看", symbol: "checkmark.circle", tone: .systemGreen)
         case "error": LightState(name: "执行异常", symbol: "exclamationmark.circle", tone: .systemRed)
@@ -60,6 +61,9 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var page: Page = .overview
     private var lightKey = "running"
     private var snapshot: Snapshot?
+    private var titles: [String:String] = [:]
+    private var requestedIDs: [String] = []
+    private var lastTitleQuery = Date.distantPast
     private var firstStatus = true
     private var isRefreshing = false
     private var isBusy = false
@@ -188,14 +192,25 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private func select(_ destination: Page) {
         guard destination != page else { return }
         page = destination
+        titles.removeAll()
+        requestedIDs.removeAll()
+        lastTitleQuery = .distantPast
+        refreshTitles()
         notice.stringValue = ""
         render(preserveScroll: false)
     }
 
-    private func stateSignature(_ value: Snapshot?) -> String {
-        guard let value else { return "" }
-        let sessions = value.sessions.map { "\($0.id)\t\($0.state)" }.joined(separator: "\n")
-        return "\(value.device)|\(value.paused)|\(value.active)|\(value.source)|\(value.preview)|\(sessions)"
+    private func refreshTitles() {
+        guard page == .sessions else { return }
+        let ids = snapshot?.sessions.map(\.id) ?? []
+        guard requestedIDs != ids || Date().timeIntervalSince(lastTitleQuery) >= 15 else { return }
+        requestedIDs = ids
+        lastTitleQuery = Date()
+        Client.titles(ids) { [weak self] values in
+            guard let self, self.page == .sessions, self.requestedIDs == ids, values != self.titles else { return }
+            self.titles = values
+            self.render()
+        }
     }
 
     @objc private func refresh() {
@@ -205,9 +220,10 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
             guard let self else { return }
             let connectionChanged = (self.snapshot == nil) != (result == nil)
             let draftIsClean = self.draftLights == self.savedLights
-            let changed = self.stateSignature(result) != self.stateSignature(self.snapshot)
+            let changed = result != self.snapshot
             self.isRefreshing = false
             self.snapshot = result
+            self.refreshTitles()
             if self.isPreviewing && result?.preview != true && self.notice.stringValue.hasPrefix("正在预览") {
                 self.notice.stringValue = "预览已结束。"
             }
@@ -360,7 +376,8 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let activeKey = snapshot?.active ?? "idle"
         let settingsKey = activeKey == "errorUnread" ? "error" : activeKey
         let tone: NSColor
-        if online, let l = savedLights[settingsKey] {
+        if online && activeKey == "pinned" { tone = .systemGreen }
+        else if online, let l = savedLights[settingsKey] {
             tone = NSColor(hue: CGFloat(l.hue) / 255, saturation: CGFloat(l.sat) / 255, brightness: 1, alpha: 1)
         } else { tone = accent }
         let hero = Surface(ink(0.07, 0.115, 0.14), radius: 13)
@@ -579,7 +596,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private func updateLightButtons() {
         let canSave = snapshot != nil && !isBusy && draftLights != savedLights
         saveButton?.isEnabled = canSave
-        previewButton?.isEnabled = snapshot?.device == "ready" && snapshot?.paused == false && !isBusy
+        previewButton?.isEnabled = snapshot?.device == "ready" && snapshot?.paused == false && snapshot?.active != "pinned" && !isBusy
         stopPreviewButton?.isEnabled = isPreviewing && !isBusy
     }
 
@@ -625,36 +642,70 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func sessions() -> NSView {
         let all = snapshot?.sessions ?? []
-        let reminders = all.filter { isReminder($0.state) }.count
-        let title = section("会话", detail: reminders == 0 ? "查看 Agent 的执行状态。" : "有 \(reminders) 条会话提醒待查看。")
-        var rows: [NSView] = [title]
+        let held = all.filter { $0.priority == "held" }
+        let reminders = all.filter { isReminder($0.state) && $0.priority != "held" }.count
+        let detail = held.isEmpty
+            ? "开启「完成时常亮」后，本轮成功完成时绿灯将优先显示。"
+            : "在 Codex 侧边栏点击对应会话，即可解除该会话的绿灯。"
+        var rows: [NSView] = [section("会话", detail: detail)]
         if all.isEmpty {
-            let detail = snapshot == nil ? "启用后台后，即可查看 Agent 会话。" : "收到 Agent 事件后，会话将在这里显示。"
-            let empty = infoRow(symbol: "bubble.left.and.bubble.right", title: "暂无会话", detail: detail)
-            rows.append(empty)
+            let hint = snapshot == nil ? "启用后台后即可查看会话。" : "收到 Codex 事件后，会话将在这里显示。"
+            rows.append(infoRow(symbol: "bubble.left.and.bubble.right", title: "暂无会话", detail: hint))
         }
-        for session in all {
-            let state = LightState.named(session.state)
-            let text = label(session.id, size: 12, color: .secondaryLabelColor)
-            text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-            text.lineBreakMode = .byTruncatingMiddle
-            text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            text.isSelectable = true
-            text.toolTip = session.id
-            let summary = stack(.vertical, 4, [label(state.name, weight: .semibold), text])
-            let image = icon(state.symbol, color: state.tone, size: 17)
-            image.widthAnchor.constraint(equalToConstant: 25).isActive = true
-            let terminal = isReminder(session.state)
-            let action = Button(terminal ? "清除提醒" : "清除状态") { [weak self] in
-                self?.run(terminal ? "ack \(session.id)" : "event \(session.id) cancel")
+        if snapshot?.sidebar == "denied" {
+            let settings = Button("打开系统设置") {
+                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
             }
-            action.toolTip = "只清除本地灯光提示，Codex 任务会继续运行"
-            let clear: [NSView] = [action]
-            rows.append(card(stack(.horizontal, 10, [image, summary, gap()] + clear), padding: 13))
+            rows.append(infoRow(symbol: "hand.raised", title: "需要辅助功能权限",
+                                detail: "允许 YUANkeyboard 识别 Codex 侧边栏点击。", controls: [settings]))
+        } else if !held.isEmpty && snapshot?.sidebar == "unavailable" {
+            rows.append(infoRow(symbol: "exclamationmark.circle", title: "暂时无法识别会话点击",
+                                detail: "请打开 Codex 并检查辅助功能权限。"))
+        }
+        for session in held + all.filter({ $0.priority != "held" }) {
+            let locked = session.priority == "held"
+            let armed = session.priority == "armed"
+            let state = LightState.named(session.state)
+            let title = label(titles[session.id] ?? session.shortID, weight: .semibold)
+            title.lineBreakMode = .byTruncatingTail
+            title.maximumNumberOfLines = 1
+            title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            title.toolTip = [titles[session.id], session.id].compactMap { $0 }.joined(separator: "\n")
+            let subtitle = locked
+                ? (session.state == "idle" ? "已完成 · 绿灯常亮" : "绿灯常亮 · 当前" + state.name)
+                : armed ? state.name + " · 完成后绿灯常亮" : state.name
+            let caption = label(subtitle, size: 12, color: locked ? .systemGreen : .secondaryLabelColor)
+            caption.toolTip = session.id
+            let summary = stack(.vertical, 4, [title, caption])
+            summary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let image = icon(locked || armed ? "pin.fill" : state.symbol,
+                             color: locked ? .systemGreen : state.tone, size: 17)
+            image.widthAnchor.constraint(equalToConstant: 25).isActive = true
+            var controls: [NSView] = []
+            if locked {
+                controls.append(label("在 Codex 中点击会话", size: 12, color: .secondaryLabelColor))
+            } else if armed || session.state == "running" || session.state == "waiting" {
+                let pin = Button(armed ? "取消常亮" : "完成时常亮") { [weak self] in
+                    self?.run((armed ? "disarm " : "arm ") + session.id)
+                }
+                pin.toolTip = "本轮完成后绿灯持续常亮，直到在 Codex 侧边栏点击对应会话。"
+                controls.append(pin)
+            }
+            if !locked && !armed {
+                let terminal = isReminder(session.state)
+                let action = Button(terminal ? "清除提醒" : "清除状态") { [weak self] in
+                    self?.run(terminal ? "ack \(session.id)" : "event \(session.id) cancel")
+                }
+                action.toolTip = "只清除本地灯光提示，Codex 任务会继续运行"
+                controls.append(action)
+            }
+            let row = stack(.horizontal, 10, [image, summary, gap()] + controls)
+            row.toolTip = session.id
+            rows.append(card(row, padding: 13))
         }
         let content = stack(.vertical, 12, rows)
         rows.dropFirst().forEach { fullWidth($0, in: content) }
-        let clearAll = Button("清除所有提醒") { [weak self] in self?.run("ack all") }
+        let clearAll = Button("清除普通提醒") { [weak self] in self?.run("ack all") }
         clearAll.isEnabled = reminders > 0
         return scrollPage(content, footer: stack(.horizontal, 8, [notice, gap(), clearAll]))
     }

@@ -19,6 +19,17 @@ s=s[:a]+r'''
             if name=="approval" { loginStatus = .requiresApproval }
             if name=="enabled" { loginStatus = .enabled }
             snapshot = name=="offline" ? nil : sample
+            if name=="sessions" {
+                snapshot?.active = "pinned"
+                snapshot?.sidebar = "active"
+                snapshot?.sessions = [
+                    Session(id:"a",state:"idle",priority:"held"),
+                    Session(id:"b",state:"waiting",priority:"armed"),
+                    Session(id:"c",state:"running"),
+                    Session(id:"abcd-1235-1234-3456",state:"unread")]
+                titles = ["a":"检查多会话下的灯光优先级", "b":"核对键盘连接状态",
+                          "c":"整理应用设置页的反馈，检查长会话标题和不同窗口尺寸下的显示效果"]
+            }
             sidebarStatus.stringValue = serviceName
             page = name=="sessions" ? .sessions : ["lights","done"].contains(name) ? .lights : .overview
             lightKey = name=="done" ? "done":"running"

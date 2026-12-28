@@ -6,10 +6,11 @@
 /* Call start/stop on the owning thread. Keep both ends of the event pipe open
  * until stop returns. fd is the caller-owned nonblocking write end.
  *
- * The macOS watcher emits "event ID STATUS\n". Done and error include an
- * additional turn ID when present. It restores open turns in recent desktop
- * threads, then monitors new records without replaying past reminders. */
-bool codex_start(const char *sessions_path, int fd);
+ * The watcher emits "event ID STATUS [TURN]\n". At startup only open turns
+ * and explicitly requested successful completions are restored. The optional
+ * predicate runs synchronously during startup, before the event stream. */
+typedef bool (*codex_restore_fn)(const char *id, const char *turn);
+bool codex_start(const char *sessions_path, int fd, codex_restore_fn restore);
 void codex_stop(void);
 
 #endif

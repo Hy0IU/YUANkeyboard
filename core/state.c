@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-const char *const states[]={"idle","unread","running","done","errorUnread","error","waiting"};
+const char *const states[]={"idle","unread","running","done","errorUnread","error","waiting","pinned"};
 const enum State keys[]={RUNNING,WAITING,DONE,ERROR_NEW};
 
 void model_init(Model *m) {
@@ -23,12 +23,28 @@ static void drop(Model *m,size_t i) {
     m->count--;
     memmove(m->sessions+i,m->sessions+i+1,(m->count-i)*sizeof(Session));
 }
+// A held completion is independent of any subsequent turn on this thread.
+bool model_priority(Model *m,const char *id,enum Priority expected,enum Priority next) {
+    if (!valid_id(id)) return false;
+    for (size_t i=0;i<m->count;i++) {
+        Session *s=m->sessions+i;
+        if (strcmp(s->id,id) || s->priority!=expected) continue;
+        if (next==ARMED && s->state!=RUNNING && s->state!=WAITING) return false;
+        s->priority=next;
+        if (next==NORMAL && s->state==IDLE) drop(m,i);
+        return true;
+    }
+    return false;
+}
+
 bool model_ack(Model *m,const char *id) {
     bool all=!strcmp(id,"all");
     if (!all && !valid_id(id)) return false;
     for (size_t i=m->count;i--;) {
         Session *s=m->sessions+i;
-        if (terminal(s->state) && (all || !strcmp(s->id,id))) drop(m,i);
+        if (!terminal(s->state) || (!all && strcmp(s->id,id))) continue;
+        if (s->priority==HELD) s->state=IDLE;
+        else drop(m,i);
     }
     return true;
 }
@@ -44,7 +60,8 @@ bool model_event(Model *m,const char *id,const char *name,const char *turn,int64
     else return false;
     size_t i=0;
     while (i<m->count && strcmp(id,m->sessions[i].id)) i++;
-    if (next==IDLE) {
+    enum Priority priority=i<m->count ? m->sessions[i].priority : NORMAL;
+    if (next==IDLE && priority!=HELD) {
         if (i<m->count) drop(m,i);
         return true;
     }
@@ -52,14 +69,21 @@ bool model_event(Model *m,const char *id,const char *name,const char *turn,int64
         if (i==MAX_SESSIONS) {
             size_t oldest=MAX_SESSIONS;
             for (size_t j=0;j<m->count;j++)
-                if (terminal(m->sessions[j].state) &&
+                if (m->sessions[j].priority==NORMAL && terminal(m->sessions[j].state) &&
                     (oldest==MAX_SESSIONS || m->sessions[j].since<m->sessions[oldest].since)) oldest=j;
             if (oldest==MAX_SESSIONS) return false;
             i=oldest;
         } else m->count++;
     }
     Session *s=m->sessions+i;
-    *s=(Session){.state=next,.since=now};
+    if (priority==ARMED && (next==ERROR_NEW ||
+        (turn && s->turn[0] && strcmp(turn,s->turn)))) priority=NORMAL;
+    if (priority!=NORMAL && next==DONE) {
+        priority=HELD;
+        next=IDLE;
+        m->demo=IDLE;
+    }
+    *s=(Session){.state=next,.since=now,.priority=priority};
     strcpy(s->id,id);
     if (turn) strcpy(s->turn,turn);
     return true;
@@ -94,6 +118,7 @@ static int index_of(enum State s) {
 enum State model_active(const Model *m) {
     enum State best=IDLE;
     for (size_t i=0;i<m->count;i++) {
+        if (m->sessions[i].priority==HELD) return PINNED;
         enum State state=m->sessions[i].state;
         // Completed, unread tasks stay in the session list only.
         if (state!=UNREAD && state>best) best=state;
@@ -102,6 +127,7 @@ enum State model_active(const Model *m) {
 }
 static int64_t earlier(int64_t a,int64_t b) {return a<b?a:b;}
 bool model_preview(Model *m, enum State key, Light value, bool update, int64_t now) {
+    if (model_active(m)==PINNED) return false;
     if (update && (m->demo==IDLE || now>=m->extended)) return false;
     if (!update || key!=m->demo || key!=ERROR_NEW ||
         value.seconds!=m->preview.seconds || value.brightness!=m->preview.brightness) {
@@ -142,6 +168,10 @@ int64_t model_tick(Model *m,int64_t now) {
 Output model_output(const Model *m,int64_t now) {
     enum State s=m->demo ? m->demo : (m->paused ? IDLE : model_active(m));
     if (!s) return (Output){0};
+    if (s==PINNED) {
+        Light done=m->lights[2];
+        return (Output){true,true,85,255,done.brightness ? done.brightness : 153,done.speed};
+    }
     Light l=m->demo ? m->preview : m->lights[index_of(s)];
     bool solid=s==DONE || (s==ERROR_NEW && (!m->demo || now<m->started+1000*l.seconds));
     bool dim=s==ERROR_UNREAD || (s==ERROR_NEW && !solid);
