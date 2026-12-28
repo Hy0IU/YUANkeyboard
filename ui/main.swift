@@ -1,0 +1,680 @@
+import AppKit
+import ServiceManagement
+
+private enum Page: String, CaseIterable {
+    case overview = "概览"
+    case lights = "灯效"
+    case sessions = "会话"
+
+    var symbol: String {
+        switch self {
+        case .overview: "rectangle.grid.2x2"
+        case .lights: "lightbulb"
+        case .sessions: "bubble.left.and.bubble.right"
+        }
+    }
+}
+
+private struct LightState {
+    let name: String
+    let symbol: String
+    let tone: NSColor
+
+    static let order = ["running", "waiting", "done", "error"]
+
+    static func named(_ key: String) -> LightState {
+        switch key {
+        case "running": LightState(name: "执行中", symbol: "waveform", tone: accent)
+        case "waiting": LightState(name: "等待交互", symbol: "hourglass", tone: .systemOrange)
+        case "done": LightState(name: "执行完成", symbol: "checkmark.circle", tone: .systemGreen)
+        case "unread": LightState(name: "完成待查看", symbol: "checkmark.circle", tone: .systemGreen)
+        case "error": LightState(name: "执行异常", symbol: "exclamationmark.circle", tone: .systemRed)
+        case "errorUnread": LightState(name: "异常待查看", symbol: "exclamationmark.circle", tone: .systemRed)
+        default: LightState(name: "空闲", symbol: "moon", tone: .secondaryLabelColor)
+        }
+    }
+}
+
+@MainActor
+private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 876, height: 626),
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                  backing: .buffered, defer: false)
+    private let body = NSView()
+    private let sidebarStatus = label("正在连接…", size: 11, color: .secondaryLabelColor)
+    private let notice = label("", size: 12, color: .secondaryLabelColor)
+    private var navigation: [Page: Choice] = [:]
+    private let agentName = "app.yuankeyboard.background.plist"
+    private lazy var loginService = SMAppService.agent(plistName: agentName)
+    private var currentLoginStatus: SMAppService.Status {
+        let status = loginService.status
+        guard status == .notFound else { return status }
+        // Before first registration macOS may have no background item record.
+        let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
+        let plist = contents.appendingPathComponent("Library/LaunchAgents/\(agentName)")
+        let core = contents.appendingPathComponent("MacOS/yk-core")
+        return FileManager.default.isReadableFile(atPath: plist.path) &&
+            FileManager.default.isExecutableFile(atPath: core.path) ? .notRegistered : .notFound
+    }
+    private var loginStatus: SMAppService.Status = .notRegistered
+    private var page: Page = .overview
+    private var lightKey = "running"
+    private var snapshot: Snapshot?
+    private var firstStatus = true
+    private var isRefreshing = false
+    private var isBusy = false
+    private var isPreviewing = false
+    private var previewTimer: Timer?
+    private var previewSending = false
+    private var previewDirty = false
+    private var savedLights = Client.defaults
+    private var draftLights = Client.defaults
+    private var refreshTimer: Timer?
+    private weak var saveButton: Button?
+    private weak var previewButton: Button?
+    private weak var stopPreviewButton: Button?
+    private weak var activeColorWell: ColorWell?
+    private weak var pageScroll: NSScrollView?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        window.title = "YUANkeyboard"
+        window.contentMinSize = NSSize(width: 796, height: 540)
+        window.delegate = self
+        window.isReleasedWhenClosed = false
+        window.center()
+        loginStatus = currentLoginStatus
+        setupInterface()
+        render()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        refresh()
+        refreshTimer = Timer.scheduledTimer(timeInterval: 2, target: self,
+                                            selector: #selector(refresh), userInfo: nil, repeats: true)
+        refreshTimer?.tolerance = 0.4
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        let current = currentLoginStatus
+        if current != loginStatus {
+            loginStatus = current
+            if page == .overview { render() }
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        NSApp.terminate(nil)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        refreshTimer?.invalidate()
+        cancelUpdates()
+        Client.closePreview()
+    }
+
+    private func setupInterface() {
+        let sidebar = NSVisualEffectView()
+        sidebar.material = .sidebar
+        sidebar.blendingMode = .behindWindow
+        sidebar.state = .followsWindowActiveState
+        sidebar.translatesAutoresizingMaskIntoConstraints = false
+        sidebar.widthAnchor.constraint(equalToConstant: 186).isActive = true
+
+        let appIcon = Surface(accent.withAlphaComponent(0.18), stroke: accent.withAlphaComponent(0.28), radius: 8)
+        pin(icon("keyboard", color: accent, size: 16), in: appIcon, horizontal: 6, vertical: 6)
+        let brand = stack(.vertical, 2, [
+            label("YUANkeyboard", weight: .semibold),
+            label("EM60 状态灯", size: 11, color: .secondaryLabelColor)
+        ])
+        let identity = stack(.horizontal, 7, [appIcon, brand])
+        let items = Page.allCases.map { destination in
+            let button = Choice(destination.rawValue, symbol: destination.symbol) { [weak self] in
+                self?.select(destination)
+            }
+            navigation[destination] = button
+            return button
+        }
+        let nav = stack(.vertical, 4, items)
+        for item in items {
+            item.widthAnchor.constraint(equalTo: nav.widthAnchor).isActive = true
+        }
+        let status = stack(.horizontal, 6, [icon("circle.fill", color: accent, size: 7), sidebarStatus])
+        let sideContents = stack(.vertical, 16, [identity, nav, gap(), status])
+        pin(sideContents, in: sidebar, horizontal: 12, vertical: 18)
+        nav.widthAnchor.constraint(equalTo: sideContents.widthAnchor).isActive = true
+
+        let divider = NSBox()
+        divider.boxType = .separator
+        let root = NSView()
+        for view in [sidebar, divider, body] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.topAnchor.constraint(equalTo: root.topAnchor),
+                view.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+            ])
+        }
+        NSLayoutConstraint.activate([
+            sidebar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            sidebar.trailingAnchor.constraint(equalTo: divider.leadingAnchor),
+            divider.widthAnchor.constraint(equalToConstant: 1),
+            divider.trailingAnchor.constraint(equalTo: body.leadingAnchor),
+            body.trailingAnchor.constraint(equalTo: root.trailingAnchor)
+        ])
+        window.contentView = root
+
+        let menuBar = NSMenu()
+        let appItem = NSMenuItem()
+        menuBar.addItem(appItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "退出 YUANkeyboard", action: #selector(NSApplication.terminate(_:)),
+                        keyEquivalent: "q")
+        appItem.submenu = appMenu
+        let editItem = NSMenuItem()
+        menuBar.addItem(editItem)
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editItem.submenu = editMenu
+        let windowItem = NSMenuItem()
+        menuBar.addItem(windowItem)
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowItem.submenu = windowMenu
+        NSApp.mainMenu = menuBar
+    }
+
+    private func select(_ destination: Page) {
+        guard destination != page else { return }
+        page = destination
+        notice.stringValue = ""
+        render(preserveScroll: false)
+    }
+
+    private func stateSignature(_ value: Snapshot?) -> String {
+        guard let value else { return "" }
+        let sessions = value.sessions.map { "\($0.id)\t\($0.state)" }.joined(separator: "\n")
+        return "\(value.device)|\(value.paused)|\(value.active)|\(value.source)|\(value.preview)|\(sessions)"
+    }
+
+    @objc private func refresh() {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        Client.status { [weak self] result in
+            guard let self else { return }
+            let connectionChanged = (self.snapshot == nil) != (result == nil)
+            let draftIsClean = self.draftLights == self.savedLights
+            let changed = self.stateSignature(result) != self.stateSignature(self.snapshot)
+            self.isRefreshing = false
+            self.snapshot = result
+            if self.isPreviewing && result?.preview != true && self.notice.stringValue.hasPrefix("正在预览") {
+                self.notice.stringValue = "预览已结束。"
+            }
+            self.isPreviewing = result?.preview == true
+            var lightsChanged = false
+            if let actual = result?.lights, actual != self.savedLights {
+                if draftIsClean {
+                    self.draftLights = actual
+                    lightsChanged = true
+                }
+                self.savedLights = actual
+            }
+            let first = self.firstStatus
+            self.firstStatus = false
+            self.sidebarStatus.stringValue = self.serviceName
+            if self.page == .lights ? (lightsChanged || first || connectionChanged) : first || changed || lightsChanged {
+                self.render()
+            }
+            self.updateLightButtons()
+        }
+    }
+
+    private var serviceName: String {
+        if firstStatus && snapshot == nil { return "正在连接…" }
+        guard let snapshot else { return "后台已停止" }
+        return snapshot.paused ? "联动已暂停" : "后台运行中"
+    }
+
+    private var deviceName: String {
+        switch snapshot?.device {
+        case "ready": "EM60 已连接"
+        case "disconnected": "等待连接 EM60"
+        case "disabled": "键盘灯光已关闭"
+        case "multiple": "检测到多个兼容设备"
+        case "error": "无法访问 EM60"
+        default: "等待后台启动"
+        }
+    }
+
+    private func render(preserveScroll: Bool = true) {
+        let scrollPosition = preserveScroll ? pageScroll?.contentView.bounds.origin : nil
+        if activeColorWell?.isActive == true { activeColorWell?.deactivate() }
+        navigation.forEach { $0.value.chosen = $0.key == page }
+        body.subviews.forEach { $0.removeFromSuperview() }
+        let content: NSView
+        switch page {
+        case .overview: content = overview()
+        case .lights: content = lightSettings()
+        case .sessions: content = sessions()
+        }
+        pin(content, in: body)
+        if let scrollPosition, scrollPosition.y > 0, let pageScroll {
+            body.layoutSubtreeIfNeeded()
+            pageScroll.contentView.scroll(to: pageScroll.contentView.constrainBoundsRect(
+                CGRect(origin: scrollPosition, size: pageScroll.contentView.bounds.size)
+            ).origin)
+            pageScroll.reflectScrolledClipView(pageScroll.contentView)
+        }
+    }
+
+    private func section(_ title: String, detail: String) -> NSStackView {
+        stack(.vertical, 4, [
+            label(title, size: 28, weight: .semibold),
+            label(detail, color: .secondaryLabelColor)
+        ])
+    }
+
+    private func fullWidth(_ view: NSView, in stack: NSStackView) {
+        view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+
+    private func scrollPage(_ content: NSView, footer: NSView? = nil) -> NSView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        pageScroll = scroll
+        let document = ScrollDocument()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = document
+        pin(content, in: document, horizontal: 27, vertical: 23)
+        document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
+        guard let footer else { return scroll }
+
+        let line = NSBox()
+        line.boxType = .separator
+        let footerContainer = NSView()
+        pin(footer, in: footerContainer, horizontal: 27, vertical: 12)
+        let layout = stack(.vertical, 0, [scroll, line, footerContainer])
+        for view in [scroll, line, footerContainer] {
+            fullWidth(view, in: layout)
+        }
+        scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
+        scroll.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        return layout
+    }
+
+    private func loginRow() -> NSView {
+        let toggle = NSSwitch()
+        toggle.setAccessibilityLabel("登录时自动启动")
+        toggle.target = self
+        toggle.action = #selector(changeLoginSetting(_:))
+        toggle.state = loginStatus == .enabled || loginStatus == .requiresApproval ? .on : .off
+        let detail: String
+        var controls = [NSView]()
+        switch loginStatus {
+        case .requiresApproval:
+            detail = "尚未生效，请在系统设置中允许后台活动。"
+            controls.append(Button("打开系统设置") { SMAppService.openSystemSettingsLoginItems() })
+        case .notFound:
+            detail = "未找到启动服务，请检查应用安装是否完整。"
+            toggle.isEnabled = false
+        case .enabled, .notRegistered:
+            detail = "登录 Mac 后自动运行灯效后台，不打开设置窗口。"
+        @unknown default:
+            detail = "暂时无法读取系统登录项。"
+            toggle.isEnabled = false
+        }
+        controls.append(toggle)
+        return infoRow(symbol: "power", title: "登录时自动启动", detail: detail, controls: controls)
+    }
+
+    @objc private func changeLoginSetting(_ sender: NSSwitch) {
+        let enable = sender.state == .on
+        sender.isEnabled = false
+        do {
+            if enable { try loginService.register() }
+            else { try loginService.unregister() }
+            notice.stringValue = ""
+        } catch {
+            let code = (error as NSError).code
+            notice.stringValue = "登录项更新失败（\(code)），请检查系统设置中的登录项与扩展。"
+        }
+        loginStatus = currentLoginStatus
+        if enable && loginStatus == .requiresApproval { notice.stringValue = "" }
+        if enable && loginStatus == .notRegistered && notice.stringValue.isEmpty {
+            notice.stringValue = "系统尚未确认登录项，请检查登录项与扩展。"
+        }
+        render()
+        refresh()
+    }
+
+    private func overview() -> NSView {
+        let active = LightState.named(snapshot?.active ?? "idle")
+        let online = snapshot?.device == "ready" && snapshot?.paused == false
+        let lightName = isPreviewing ? "正在预览" : online ? active.name : snapshot?.paused == true ? "联动已暂停" : deviceName
+        let lightDetail = online ? "当前灯光" : "键盘状态"
+        let activeKey = snapshot?.active ?? "idle"
+        let settingsKey = activeKey == "unread" ? "done" : activeKey == "errorUnread" ? "error" : activeKey
+        let tone: NSColor
+        if online, let l = savedLights[settingsKey] {
+            tone = NSColor(hue: CGFloat(l.hue) / 255, saturation: CGFloat(l.sat) / 255, brightness: 1, alpha: 1)
+        } else { tone = accent }
+        let hero = Surface(ink(0.07, 0.115, 0.14), radius: 13)
+        let description = stack(.vertical, 6, [
+            label(lightDetail, size: 12, weight: .medium, color: ink(0.65, 0.74, 0.77)),
+            label(lightName, size: 25, weight: .semibold, color: .white)
+        ])
+        let heroContent = stack(.horizontal, 12, [description, gap(), KeyboardArt(tone: tone)])
+        pin(heroContent, in: hero, horizontal: 21, vertical: 14)
+        let serviceAction = Button(snapshot == nil ? "启用后台" : snapshot?.paused == true ? "恢复联动" : "暂停联动") {
+            [weak self] in
+            guard let self else { return }
+            let command = self.snapshot == nil ? "start" : self.snapshot?.paused == true ? "resume" : "pause"
+            self.run(command)
+        }
+        let serviceButtons: [NSView]
+        if snapshot != nil {
+            serviceButtons = [serviceAction, Button("停止后台") { [weak self] in self?.run("stop") }]
+        } else {
+            serviceButtons = [serviceAction]
+            serviceAction.keyEquivalent = "\r"
+        }
+        let deviceDetail: String
+        switch snapshot?.device {
+        case "ready": deviceDetail = "Solodros EC BM60 · USB 5594:0005"
+        case "disabled": deviceDetail = "打开键盘的 RGB 总开关后即可联动"
+        case "multiple": deviceDetail = "仅连接一把兼容键盘后即可联动"
+        case "error": deviceDetail = "检查 USB 连接及其他 VIA 工具的占用"
+        default: deviceDetail = "连接 USB 后由后台自动识别"
+        }
+        let eventDetail: String
+        if let snapshot {
+            eventDetail = snapshot.source ? "正在监听本机 Codex Desktop 的新事件" : "事件源未就绪，请打开 Codex 后重启后台"
+        } else {
+            eventDetail = "启用后从本机 Codex Desktop 读取会话状态和已读标记"
+        }
+        let device = infoRow(symbol: "keyboard", title: deviceName, detail: deviceDetail)
+        let service = infoRow(symbol: "bolt.horizontal.circle", title: serviceName,
+                              detail: "关闭设置窗口后，后台继续运行", controls: serviceButtons)
+        let login = loginRow()
+        let source = infoRow(symbol: "terminal", title: "Codex 事件源", detail: eventDetail)
+        let content = stack(.vertical, 14, [
+            section("概览", detail: "查看 EM60 的连接、当前灯光与后台状态。"),
+            hero, device, service, login, source
+        ])
+        [hero, device, service, login, source].forEach { fullWidth($0, in: content) }
+        let footer = notice.stringValue.isEmpty ? nil : stack(.horizontal, 8, [notice, gap()])
+        return scrollPage(content, footer: footer)
+    }
+
+    private func infoRow(symbol: String, title: String, detail: String, controls: [NSView] = []) -> NSView {
+        let heading = stack(.vertical, 4, [
+            label(title, weight: .semibold), label(detail, size: 12, color: .secondaryLabelColor)
+        ])
+        let image = icon(symbol, color: accent, size: 17)
+        image.widthAnchor.constraint(equalToConstant: 25).isActive = true
+        return card(stack(.horizontal, 11, [image, heading, gap()] + controls), padding: 13)
+    }
+
+    private func lightSettings() -> NSView {
+        let heading = section("灯效", detail: snapshot == nil ? "请先在概览中启用后台，再预览或保存灯效。" : "开启实机预览后，调整会同步到键盘。点击保存才会记住设置。")
+        let selectedKey = lightKey
+        let light = draftLights[selectedKey] ?? Client.defaults[selectedKey]!
+        let states = LightState.order.map { key -> Choice in
+            let state = LightState.named(key)
+            let choice = Choice(state.name, symbol: state.symbol, tone: state.tone, centered: true) { [weak self] in
+                guard let self, key != self.lightKey else { return }
+                self.lightKey = key
+                if !self.isPreviewing { self.notice.stringValue = "" }
+                self.schedulePreview()
+                self.render(preserveScroll: false)
+            }
+            choice.chosen = selectedKey == key
+            return choice
+        }
+        let choices = stack(.horizontal, 7, states)
+        choices.distribution = .fillEqually
+
+        let hue = CGFloat(light.hue) / 255
+        let saturation = CGFloat(light.sat) / 255
+        let color = NSColor(hue: hue, saturation: saturation, brightness: 1, alpha: 1)
+        let colorWell = ColorWell(color: color) { [weak self] color in
+            guard let self, let rgb = color.usingColorSpace(.sRGB) else { return }
+            guard var updated = self.draftLights[selectedKey] else { return }
+            if rgb.saturationComponent != 0 {
+                updated.hue = Int((rgb.hueComponent * 255).rounded())
+            }
+            updated.sat = Int((rgb.saturationComponent * 255).rounded())
+            self.draftLights[selectedKey] = updated
+            self.schedulePreview()
+            self.updateLightButtons()
+        }
+        activeColorWell = colorWell
+        let colorRow = stack(.horizontal, 12, [label("颜色", weight: .medium), gap(), colorWell])
+        let solidFirst = selectedKey == "done" || selectedKey == "error"
+        let brightness = slider(solidFirst ? "常亮亮度" : "亮度", field: \.brightness, key: selectedKey,
+                                light: light)
+        let speed = slider("呼吸速度", field: \.speed, key: selectedKey, light: light)
+        let controls = stack(.vertical, 13, [colorRow, brightness, speed])
+        for control in [colorRow, brightness, speed] { fullWidth(control, in: controls) }
+        let lighting = card(controls)
+        var views: [NSView] = [heading, choices, lighting]
+        if solidFirst {
+            let hold = slider("常亮时长", field: \.seconds, key: selectedKey, light: light)
+            let dim = slider("低亮度", field: \.dim, key: selectedKey, light: light)
+            let phases = stack(.vertical, 12, [
+                label("提醒阶段", weight: .semibold), hold, dim,
+                label("常亮结束后，转为低亮度呼吸，直到该会话被查看或手动清除。",
+                      size: 12, color: .secondaryLabelColor)
+            ])
+            for control in [hold, dim] { fullWidth(control, in: phases) }
+            views.append(card(phases))
+        } else {
+            views.append(label("整圈底灯以呼吸灯效显示此状态。", size: 12, color: .secondaryLabelColor))
+        }
+        let restore = Button("恢复默认") { [weak self] in
+            guard let self else { return }
+            self.draftLights = Client.defaults
+            self.schedulePreview()
+            self.notice.stringValue = "已载入默认灯效，保存后生效。"
+            self.render()
+        }
+        let preview = Button("实机预览") { [weak self] in self?.previewLight() }
+        let stopPreview = Button("停止预览") { [weak self] in self?.run("cancelpreview") }
+        let save = Button("保存设置") { [weak self] in self?.saveLights() }
+        previewButton = preview
+        stopPreviewButton = stopPreview
+        saveButton = save
+        updateLightButtons()
+        let footer = stack(.vertical, 7, [
+            notice,
+            stack(.horizontal, 7, [restore, gap(), stopPreview, preview, save])
+        ])
+        if let buttons = footer.arrangedSubviews.last { fullWidth(buttons, in: footer) }
+
+        let content = stack(.vertical, 15, views)
+        for view in views.dropFirst() { fullWidth(view, in: content) }
+        return scrollPage(content, footer: footer)
+    }
+
+    private func slider(_ title: String, field: WritableKeyPath<Light, Int>, key: String,
+                        light: Light) -> NSView {
+        let seconds = field == \Light.seconds
+        let rawRange = seconds ? 1...60 : 0...255
+        func units(_ raw: Int) -> Int { seconds ? raw : (raw * 100 + 127) / 255 }
+        let name = label(title, weight: .medium)
+        name.widthAnchor.constraint(equalToConstant: 76).isActive = true
+        let unit = label(seconds ? "秒" : "%", size: 12, color: .secondaryLabelColor)
+        unit.widthAnchor.constraint(equalToConstant: 16).isActive = true
+        let raw = light[keyPath: field]
+        let value = NumberField(value: units(raw), range: seconds ? 1...60 : 0...100, name: title)
+        let apply: (Int) -> Void = { [weak self] number in
+            guard let self, self.draftLights[key]?[keyPath: field] != number else { return }
+            self.draftLights[key]?[keyPath: field] = number
+            self.updateLightButtons()
+            self.schedulePreview()
+        }
+        let slider = ValueSlider(value: raw, range: rawRange, name: title) { [weak value] number in
+            value?.display(units(number))
+            apply(number)
+        }
+        value.changed = { [weak slider] number in
+            let raw = seconds ? number : (number * 255 + 50) / 100
+            slider?.integerValue = raw
+            apply(raw)
+        }
+        return stack(.horizontal, 10, [name, slider, stack(.horizontal, 4, [value, unit])])
+    }
+
+    private func cancelUpdates() {
+        previewTimer?.invalidate()
+        previewTimer = nil
+        previewDirty = false
+    }
+
+    // One pending update at most, including during AppKit slider tracking.
+    private func schedulePreview() {
+        guard isPreviewing, !isBusy else { return }
+        previewDirty = true
+        guard previewTimer == nil, !previewSending else { return }
+        let timer = Timer(timeInterval: 0.08, target: self, selector: #selector(sendUpdate),
+                          userInfo: nil, repeats: false)
+        previewTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    @objc private func sendUpdate() {
+        previewTimer = nil
+        guard isPreviewing, !isBusy, let value = draftLights[lightKey] else { return }
+        previewDirty = false
+        previewSending = true
+        let key = lightKey
+        Client.command("updatepreview \(key) \(value.fields)") { [weak self] ok in
+            guard let self else { return }
+            self.previewSending = false
+            guard !self.isBusy, self.isPreviewing else { return }
+            if !ok {
+                self.isPreviewing = false
+                self.notice.stringValue = "预览已结束，请重新开启实机预览。"
+                self.updateLightButtons()
+                self.refresh()
+                return
+            }
+            if self.page == .lights {
+                self.notice.stringValue = "正在预览「\(LightState.named(key).name)」。"
+            }
+            if self.previewDirty { self.schedulePreview() }
+        }
+    }
+
+    private func updateLightButtons() {
+        let canSave = snapshot != nil && !isBusy && draftLights != savedLights
+        saveButton?.isEnabled = canSave
+        previewButton?.isEnabled = snapshot?.device == "ready" && snapshot?.paused == false && !isBusy
+        stopPreviewButton?.isEnabled = isPreviewing && !isBusy
+    }
+
+    private func previewLight() {
+        guard !isBusy, let value = draftLights[lightKey] else { return }
+        cancelUpdates()
+        let key = lightKey
+        let name = LightState.named(key).name
+        isBusy = true
+        updateLightButtons()
+        Client.preview(lightKey, value) { [weak self] success in
+            guard let self else { return }
+            self.isBusy = false
+            self.isPreviewing = success
+            if success && (key != self.lightKey || value != self.draftLights[key]) {
+                self.schedulePreview()
+            }
+            self.notice.stringValue = success ? "正在预览「\(name)」。" : "无法预览，请检查后台和键盘连接。"
+            self.updateLightButtons()
+            self.refresh()
+        }
+    }
+
+    private func saveLights() {
+        guard !isBusy else { return }
+        cancelUpdates()
+        let settings = draftLights
+        isBusy = true
+        updateLightButtons()
+        Client.save(settings) { [weak self] success in
+            guard let self else { return }
+            self.isBusy = false
+            if success { self.savedLights = settings; self.isPreviewing = false }
+            self.notice.stringValue = success ? "灯效设置已保存。" : "保存失败，请检查后台是否正在运行。"
+            self.updateLightButtons()
+            self.refresh()
+        }
+    }
+
+    private func isReminder(_ state: String) -> Bool {
+        ["done", "unread", "error", "errorUnread"].contains(state)
+    }
+
+    private func sessions() -> NSView {
+        let all = snapshot?.sessions ?? []
+        let reminders = all.filter { isReminder($0.state) }.count
+        let title = section("会话", detail: reminders == 0 ? "查看 Agent 的执行状态。" : "有 \(reminders) 条会话提醒待查看。")
+        var rows: [NSView] = [title]
+        if all.isEmpty {
+            let detail = snapshot == nil ? "启用后台后，即可查看 Agent 会话。" : "收到 Agent 事件后，会话将在这里显示。"
+            let empty = infoRow(symbol: "bubble.left.and.bubble.right", title: "暂无会话", detail: detail)
+            rows.append(empty)
+        }
+        for session in all {
+            let state = LightState.named(session.state)
+            let text = label(session.id, size: 12, color: .secondaryLabelColor)
+            text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+            text.lineBreakMode = .byTruncatingMiddle
+            text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            text.isSelectable = true
+            text.toolTip = session.id
+            let summary = stack(.vertical, 4, [label(state.name, weight: .semibold), text])
+            let image = icon(state.symbol, color: state.tone, size: 17)
+            image.widthAnchor.constraint(equalToConstant: 25).isActive = true
+            let terminal = isReminder(session.state)
+            let action = Button(terminal ? "清除提醒" : "清除状态") { [weak self] in
+                self?.run(terminal ? "ack \(session.id)" : "event \(session.id) cancel")
+            }
+            action.toolTip = "只清除本地灯光提示，Codex 任务会继续运行"
+            let clear: [NSView] = [action]
+            rows.append(card(stack(.horizontal, 10, [image, summary, gap()] + clear), padding: 13))
+        }
+        let content = stack(.vertical, 12, rows)
+        rows.dropFirst().forEach { fullWidth($0, in: content) }
+        let clearAll = Button("清除所有提醒") { [weak self] in self?.run("ack all") }
+        clearAll.isEnabled = reminders > 0
+        return scrollPage(content, footer: stack(.horizontal, 8, [notice, gap(), clearAll]))
+    }
+
+    private func run(_ command: String) {
+        guard !isBusy else { return }
+        isBusy = true
+        updateLightButtons()
+        cancelUpdates()
+        Client.command(command) { [weak self] success in
+            guard let self else { return }
+            self.isBusy = false
+            self.notice.stringValue = success ? "" : "操作失败，请稍后重试。"
+            if success && command == "cancelpreview" { self.isPreviewing = false }
+            if self.page == .overview { self.render() }
+            self.updateLightButtons()
+            self.refresh()
+        }
+    }
+}
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let settings = Settings()
+    app.setActivationPolicy(.regular)
+    app.delegate = settings
+    withExtendedLifetime(settings) { app.run() }
+}

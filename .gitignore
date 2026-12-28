@@ -1,0 +1,11 @@
+build/
+__pycache__/
+.DS_Store
+*.log
+*.pyc
+.env
+.env.*
+lights.conf
+*.sock
+*.jsonl
+*.sqlite*

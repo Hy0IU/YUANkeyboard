@@ -1,0 +1,107 @@
+"""Exercise live AppKit editors with mock service, or --usb with a running local service."""
+import json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+usb = '--usb' in sys.argv
+with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+    out = Path(tmp)
+    env = dict(os.environ)
+    if not usb:
+        env.update(YK_HOME=str(out/'service'), YK_MOCK='1', YK_NO_SOURCE='1')
+    core = out/'yk-core'
+    shutil.copy2('build/yk-core', core)
+    def ctl(*args):
+        return subprocess.check_output([core, 'ctl', *args], env=env, text=True)
+    def status():
+        return json.loads(ctl('status'))
+    s = Path('ui/main.swift').read_text()
+    a = s.index('        window.makeKeyAndOrderFront(nil)')
+    b = s.index('    func windowWillClose', a)
+    s = s[:a]+r'''
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap { descendants($0) }
+        }
+        func type(_ field: NumberField, _ text: String) {
+            precondition(window.makeFirstResponder(field))
+            let editor = field.currentEditor() as! NSTextView
+            editor.selectAll(nil)
+            editor.insertText(text, replacementRange: editor.selectedRange())
+        }
+        Client.status { initial in
+            let state = initial!
+            self.snapshot = state
+            self.firstStatus = false
+            self.savedLights = state.lights
+            self.draftLights = state.lights
+            self.page = .lights
+            self.lightKey = "done"
+            self.render()
+            self.window.contentView!.layoutSubtreeIfNeeded()
+            let fields = descendants(self.body).compactMap { $0 as? NumberField }
+            precondition(fields.count==4)
+            type(fields[2],"19")
+            precondition(self.draftLights["done"]!.seconds==19)
+            type(fields[2],"61")
+            self.window.makeFirstResponder(nil)
+            precondition(fields[2].stringValue=="19")
+            self.lightKey = "running"
+            self.render()
+            self.window.contentView!.layoutSubtreeIfNeeded()
+            let controls = descendants(self.body)
+            let value = controls.compactMap { $0 as? NumberField }[0]
+            let slider = controls.compactMap { $0 as? ValueSlider }[0]
+            self.previewLight()
+            DispatchQueue.main.asyncAfter(deadline: .now()+0.5) {
+                precondition(self.isPreviewing)
+                type(value,"51")
+                precondition(slider.integerValue==130)
+                DispatchQueue.main.asyncAfter(deadline: .now()+0.55) {
+                    precondition(self.isPreviewing && !self.previewSending && !self.previewDirty)
+                    print("typed")
+                    fflush(stdout)
+                    DispatchQueue.main.asyncAfter(deadline: .now()+0.6) {
+                        self.window.makeFirstResponder(nil)
+                        for i in 131...148 {
+                            slider.integerValue=i
+                            slider.sendAction(slider.action, to:slider.target)
+                        }
+                        precondition(value.stringValue=="58")
+                        DispatchQueue.main.asyncAfter(deadline: .now()+0.55) {
+                            precondition(self.isPreviewing && !self.previewSending && !self.previewDirty)
+                            print("dragged")
+                            fflush(stdout)
+                            DispatchQueue.main.asyncAfter(deadline: .now()+0.6) {
+                                self.run("cancelpreview")
+                                DispatchQueue.main.asyncAfter(deadline: .now()+0.4) {
+                                    precondition(!self.isPreviewing)
+                                    exit(0)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+'''+s[b:]
+    (out/'main.swift').write_text(s.replace('app.setActivationPolicy(.regular)','app.setActivationPolicy(.accessory)'))
+    subprocess.run(['swiftc','ui/Client.swift','ui/Controls.swift',out/'main.swift','-o',out/'test'],check=True)
+    if not usb: subprocess.run([core,'start'],env=env,check=True)
+    initial = status()
+    assert not initial['preview'] and not initial['paused']
+    try:
+        with subprocess.Popen([out/'test'],env=env,stdout=subprocess.PIPE,text=True) as app:
+            for step, target in [('typed',130),('dragged',148)]:
+                assert app.stdout.readline().strip()==step,step
+                assert status()['preview']
+                if usb:
+                    line = subprocess.check_output(['build/read'],text=True).splitlines()[1]
+                    print(step,line)
+                    assert target-2 <= int(line.split()[-1]) <= target
+            assert app.wait(timeout=10)==0
+        assert not status()['preview'] and status()['lights']==initial['lights']
+        print('Live editor, slider, range validation, cancellation and unsaved settings passed.')
+    finally:
+        if usb and status()['preview']: ctl('cancelpreview')
+        if not usb: ctl('stop')

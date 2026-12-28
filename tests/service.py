@@ -1,0 +1,75 @@
+"""Isolated service/IPC tests. No physical keyboard or actual Codex data."""
+import json, os, sqlite3, subprocess, sys, tempfile, time
+from pathlib import Path
+
+exe = Path(sys.argv[1]).resolve()
+with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+    root = Path(tmp)
+    home = root/'app'
+    env = dict(os.environ, YK_HOME=str(home), CODEX_HOME=tmp, YK_MOCK='1', YK_NO_SOURCE='1')
+    def call(*args, ok=True):
+        r = subprocess.run([exe, *args], env=env, capture_output=True, text=True, timeout=8)
+        assert (r.returncode == 0)==ok, (args, r)
+        return r.stdout
+    def send(s,ok=True): return call('ctl', s,ok=ok)
+    def status(): return json.loads(send('status'))
+    def start():
+        call('start')
+        return status()['pid']
+    def stop():
+        send('stop')
+        for _ in range(100):
+            if not (home/'yk.sock').exists(): return
+            time.sleep(.02)
+        raise RuntimeError('daemon failed to stop')
+    db=sqlite3.connect(root/'state_5.sqlite')
+    db.execute('PRAGMA journal_mode=WAL')
+    db.execute('CREATE TABLE thread_read_receipts(thread_id TEXT PRIMARY KEY,first_unread_turn TEXT,last_published_turn TEXT)')
+    db.execute("INSERT INTO thread_read_receipts VALUES('s','turn','turn')")
+    db.commit()
+    try:
+        pid=start()
+        assert start()==pid
+        assert status()['active']=='idle'
+        send('event s running')
+        send('event t waiting')
+        send('ack all')
+        assert status()['active']=='waiting'
+        send('event t cancel')
+        assert status()['active']=='running'
+        send('pause')
+        assert status()['paused']
+        send('preview done 85 255 180 55 1 20')
+        assert status()['preview']
+        send('updatepreview done 85 255 180 55 1 50')
+        send('updatepreview running 85 255 153 55 1 20')
+        assert status()['lights']['running']['hue']==148
+        send('cancelpreview')
+        send('updatepreview running 85 255 153 55 1 20',False)
+        assert not status()['preview']
+        send('resume')
+        config=status()['lights']
+        config['done']['seconds']=1
+        send('save '+' '.join(str(i) for l in config.values() for i in l.values()))
+        send('event s done turn')
+        assert status()['active']=='done'
+        time.sleep(1.15)
+        assert status()['active']=='unread'
+        db.execute("UPDATE thread_read_receipts SET first_unread_turn=NULL,last_published_turn='wrong'")
+        db.commit()
+        time.sleep(.5)
+        assert status()['active']=='unread'
+        db.execute("UPDATE thread_read_receipts SET last_published_turn='turn'")
+        db.commit()
+        for _ in range(30):
+            if status()['active']=='idle': break
+            time.sleep(.05)
+        assert status()['active']=='idle'
+        for s in ['bogus','ack','resume x','save bad','event x garbage','preview running 1 2 300 4 5 6','event s running\nstop']:
+            send(s,False)
+        stop()
+        assert start()!=pid and status()['lights']==config
+        print("service, settings, read-receipt matching, pause, preview and restart passed")
+    finally:
+        if (home/'yk.sock').exists(): stop()
+        db.close()

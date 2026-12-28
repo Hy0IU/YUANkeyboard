@@ -1,0 +1,710 @@
+#include "codex.h"
+
+#include <CoreServices/CoreServices.h>
+#include <dispatch/dispatch.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <fts.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { ID_MAX = 80, FILE_BUCKETS = 256, TEXT_CAP = 16384, MAX_STRING = 256 };
+enum state { IDLE, RUNNING, WAITING, DONE, ERROR, CANCEL };
+
+struct session {
+    struct session *next;
+    const struct rollout *owner;
+    char id[ID_MAX + 1], turn[ID_MAX + 1], call[ID_MAX + 1];
+    uint64_t timestamp;
+    enum state state, sent;
+    bool dirty, plan_mode;
+};
+
+struct rollout {
+    struct rollout *next;
+    struct session *session;
+    dev_t dev;
+    ino_t ino;
+    time_t born;
+    long born_nsec;
+    off_t offset;
+    bool baseline, ignored, skip_line, require_timestamp;
+};
+
+// FSEvents can defer an append notification until the writer closes its fd.
+// Keep a bounded set of direct write watches for the most recent rollouts.
+enum { WRITE_WATCHES = 64 };
+struct write_watch {
+    char *path;
+    struct timespec modified;
+    struct rollout *file;
+    dispatch_source_t source;
+};
+
+struct watcher {
+    struct write_watch writes[WRITE_WATCHES];
+    char *root;
+    int fd;
+    struct timespec started;
+    uint64_t timestamp;
+    struct rollout *files[FILE_BUCKETS];
+    struct session *sessions;
+    FSEventStreamRef stream;
+    dispatch_queue_t queue;
+    dispatch_source_t retry;
+};
+
+static struct watcher watch;
+
+struct span { const char *begin, *end; };
+
+static const char *skip_space(const char *p, const char *end)
+{
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
+    return p;
+}
+
+static const char *skip_string(const char *p, const char *end)
+{
+    for (p++; p < end; p++) {
+        if (*p == '"') return p + 1;
+        if (*p == '\\' && ++p == end) break;
+    }
+    return NULL;
+}
+
+/* Skip nested values without mistaking their keys for surrounding fields. */
+static const char *skip_value(const char *p, const char *end)
+{
+    char closers[64];
+    size_t depth = 0;
+
+    if (p == end) return NULL;
+    if (*p == '"') return skip_string(p, end);
+    if (*p != '{' && *p != '[') {
+        const char *begin = p;
+        while (p < end && !strchr(",}] \t\r", *p)) p++;
+        return p == begin ? NULL : p;
+    }
+    while (p < end) {
+        switch (*p) {
+        case '{': case '[':
+            if (depth == sizeof closers) return NULL;
+            closers[depth++] = *p++ == '{' ? '}' : ']';
+            break;
+        case '}': case ']':
+            if (closers[--depth] != *p++) return NULL;
+            if (!depth) return p;
+            break;
+        case '"':
+            p = skip_string(p, end);
+            if (!p) return NULL;
+            break;
+        default:
+            p++;
+        }
+    }
+    return NULL;
+}
+
+static bool literal(struct span value, const char *word)
+{
+    return value.begin && (size_t)(value.end - value.begin) == strlen(word) &&
+           !memcmp(value.begin, word, strlen(word));
+}
+
+static bool string_is(struct span value, const char *word)
+{
+    size_t length = strlen(word);
+    return value.begin && (size_t)(value.end - value.begin) == length + 2 &&
+           *value.begin == '"' && value.end[-1] == '"' &&
+           !memcmp(value.begin + 1, word, length);
+}
+
+static struct span member(struct span object, const char *key)
+{
+    const char *p = object.begin;
+    if (!p || p == object.end || *p != '{') return (struct span){0};
+
+    for (p++; (p = skip_space(p, object.end)) < object.end && *p == '"'; p++) {
+        const char *key_end = skip_string(p, object.end);
+        if (!key_end) break;
+        bool matches = string_is((struct span){p, key_end}, key);
+        p = skip_space(key_end, object.end);
+        if (p == object.end || *p++ != ':') break;
+        p = skip_space(p, object.end);
+        const char *end = skip_value(p, object.end);
+        if (!end) break;
+        if (matches) return (struct span){p, end};
+        p = skip_space(end, object.end);
+        if (p == object.end || *p != ',') break;
+    }
+    return (struct span){0};
+}
+
+static bool read_id(struct span value, char id[ID_MAX + 1])
+{
+    id[0] = '\0';
+    if (!value.begin || *value.begin != '"' || value.end[-1] != '"') return false;
+    size_t length = (size_t)(value.end - value.begin) - 2;
+    if (!length || length > ID_MAX) return false;
+    for (const char *p = value.begin + 1; p < value.end - 1; p++) {
+        char c = *p;
+        if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+            !(c >= '0' && c <= '9') && c != '-' && c != '_' && c != '.') return false;
+    }
+    memcpy(id, value.begin + 1, length);
+    id[length] = '\0';
+    return true;
+}
+
+/* Pack UTC digits (including milliseconds) into a sortable integer. */
+static uint64_t timestamp(const char *p, size_t len)
+{
+    if (len < 20 || p[len - 1] != 'Z') return 0;
+
+    uint64_t result = 0;
+    for (size_t i = 0; i < 19; i++) {
+        char separator = i == 4 || i == 7 ? '-' : i == 10 ? 'T' :
+                         i == 13 || i == 16 ? ':' : '\0';
+        if (separator) {
+            if (p[i] != separator) return 0;
+        } else {
+            if (p[i] < '0' || p[i] > '9') return 0;
+            result = result * 10 + (uint64_t)(p[i] - '0');
+        }
+    }
+    if (len == 20) return result * 1000;
+    if (p[19] != '.') return 0;
+    for (size_t i = 20; i < 23; i++) {
+        result *= 10;
+        if (i >= len - 1) continue;
+        if (p[i] < '0' || p[i] > '9') return 0;
+        result += (uint64_t)(p[i] - '0');
+    }
+    return result;
+}
+
+static bool older(struct timespec time, struct timespec reference)
+{
+    return time.tv_sec < reference.tv_sec ||
+           (time.tv_sec == reference.tv_sec && time.tv_nsec < reference.tv_nsec);
+}
+
+static struct session *session_for(const char *id)
+{
+    for (struct session *s = watch.sessions; s; s = s->next)
+        if (!strcmp(s->id, id)) return s;
+
+    struct session *s = calloc(1, sizeof *s);
+    if (s) {
+        strcpy(s->id, id);
+        s->next = watch.sessions;
+        watch.sessions = s;
+    }
+    return s;
+}
+
+static void metadata(struct rollout *file, struct span type, struct span payload)
+{
+    char id[ID_MAX + 1];
+    struct span originator = member(payload, "originator");
+    struct span source = member(payload, "source");
+    struct span thread_source = member(payload, "thread_source");
+    if (!string_is(type, "session_meta") || !string_is(originator, "Codex Desktop") ||
+        (source.begin && *source.begin == '{') ||
+        (thread_source.begin && !literal(thread_source, "null") &&
+         !string_is(thread_source, "user")) ||
+        !read_id(member(payload, "id"), id)) {
+        file->ignored = true;
+        return;
+    }
+    file->session = session_for(id);
+}
+
+static void set_state(struct session *s, enum state state)
+{
+    if (s->state == state && s->state <= WAITING) return;
+    s->state = state;
+    s->dirty = true;
+}
+
+static void consume_line(struct rollout *file, const char *line, size_t len, bool header)
+{
+    const char *end = line + len;
+    line = skip_space(line, end);
+    if (line == end || *line != '{') return;
+    const char *value_end = skip_value(line, end);
+    if (!value_end || skip_space(value_end, end) != end) return;
+
+    struct span object = {line, value_end};
+    struct span type = member(object, "type");
+    struct span payload = member(object, "payload");
+    if (header) {
+        metadata(file, type, payload);
+        return;
+    }
+
+    struct session *s = file->session;
+    if (!s) return;
+
+    struct span at = member(object, "timestamp");
+    uint64_t stamp = at.begin && *at.begin == '"' ?
+        timestamp(at.begin + 1, (size_t)(at.end - at.begin) - 2) : 0;
+    if ((!stamp && file->require_timestamp) ||
+        (stamp && (stamp < watch.timestamp || stamp < s->timestamp))) return;
+
+    struct span kind = member(payload, "type");
+    if (string_is(type, "response_item")) {
+        if (s->owner != file || (s->state != RUNNING && s->state != WAITING)) return;
+        char call[ID_MAX + 1];
+        if (!read_id(member(payload, "call_id"), call)) return;
+
+        if (s->state == WAITING && string_is(kind, "function_call_output") &&
+            !strcmp(call, s->call)) {
+            s->call[0] = '\0';
+            set_state(s, RUNNING);
+        } else if (s->state == RUNNING && s->plan_mode &&
+                   string_is(kind, "function_call") &&
+                   string_is(member(payload, "name"), "request_user_input")) {
+            struct span ns = member(payload, "namespace");
+            if (!ns.begin || literal(ns, "null") || string_is(ns, "message_user") ||
+                string_is(ns, "functions")) {
+                strcpy(s->call, call);
+                set_state(s, WAITING);
+            }
+        }
+        return;
+    }
+
+    if (!string_is(type, "event_msg")) return;
+    char turn[ID_MAX + 1], root[ID_MAX + 1];
+    read_id(member(payload, "turn_id"), turn);
+    if (read_id(member(payload, "root_turn_id"), root)) {
+        if (*turn && strcmp(turn, root)) return;
+        if (!*turn) strcpy(turn, root);
+    }
+    struct span attribution = member(payload, "turn_attribution");
+    struct span parent = member(attribution, "parent_turn_id");
+    if (parent.begin && !literal(parent, "null")) return;
+
+    // A desktop task may already be running when the service is enabled.
+    // Only infer it from fresh activity in the same root thread.
+    bool resumed = s->state == IDLE && *turn && stamp &&
+        string_is(kind, "item_completed") && string_is(member(payload, "thread_id"), s->id);
+    if (resumed || string_is(kind, "task_started")) {
+        if (*turn && !strcmp(s->turn, turn)) return;
+        s->owner = file;
+        strcpy(s->turn, turn);
+        s->call[0] = '\0';
+        s->plan_mode = string_is(member(payload, "collaboration_mode_kind"), "plan");
+        if (stamp) s->timestamp = stamp;
+        set_state(s, RUNNING);
+        return;
+    }
+
+    if (s->state == RUNNING || s->state == WAITING) {
+        if (*turn && *s->turn && strcmp(turn, s->turn)) return;
+        if (!*turn && s->owner != file) return;
+    }
+
+    enum state next;
+    struct span error = member(payload, "error");
+    if (string_is(kind, "task_complete")) {
+        next = error.begin && *error.begin == '{' ? ERROR : DONE;
+    } else if (string_is(kind, "turn_aborted")) {
+        struct span reason = member(payload, "reason");
+        next = error.begin && *error.begin == '{' && !string_is(reason, "interrupted") &&
+               !string_is(reason, "replaced") ? ERROR : CANCEL;
+    } else if (string_is(kind, "request_user_input") && s->state == RUNNING &&
+               literal(member(payload, "is_blocking"), "true")) {
+        if (!read_id(member(payload, "call_id"), s->call))
+            read_id(member(payload, "item_id"), s->call);
+        set_state(s, WAITING);
+        return;
+    } else {
+        return;
+    }
+    if (s->state >= DONE && !strcmp(turn, s->turn)) return;
+    s->owner = NULL;
+    strcpy(s->turn, turn);
+    s->call[0] = '\0';
+    if (stamp) s->timestamp = stamp;
+    set_state(s, next);
+}
+
+/* An irrelevant large JSON string (e.g. tool output) need not consume storage.
+ * Replace it with a short sentinel while retaining the rest of the record. */
+static off_t read_lines(struct rollout *file, int fd, off_t position, off_t size, bool header)
+{
+    char input[TEXT_CAP], line[TEXT_CAP];
+    size_t used = 0, string_start = 0;
+    bool in_string = false, escaped = false, elided = false, overflow = file->skip_line;
+    off_t complete = position;
+
+    while (position < size) {
+        off_t remaining = size - position;
+        size_t amount = remaining < (off_t)sizeof input ? (size_t)remaining : sizeof input;
+        ssize_t count = pread(fd, input, amount, position);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+
+        for (ssize_t i = 0; i < count; i++) {
+            char character = input[i];
+            if (character == '\n') {
+                complete = position + i + 1;
+                if (!overflow && !in_string) consume_line(file, line, used, header);
+                file->skip_line = false;
+                if (header || file->ignored) return complete;
+                used = 0;
+                in_string = escaped = elided = overflow = false;
+                continue;
+            }
+            if (overflow) continue;
+            if (!elided) {
+                if (used == sizeof line) {
+                    overflow = true;
+                    continue;
+                }
+                line[used++] = character;
+            }
+            if (in_string) {
+                if (!escaped && character == '"') {
+                    if (elided) line[used++] = '"';
+                    in_string = elided = false;
+                } else if (elided) {
+                    escaped = !escaped && character == '\\';
+                } else if (used - string_start > MAX_STRING) {
+                    used = string_start;
+                    memcpy(line + used, "\"~", 2);
+                    used += 2;
+                    elided = true;
+                    escaped = !escaped && character == '\\';
+                } else {
+                    escaped = !escaped && character == '\\';
+                }
+            } else if (character == '"') {
+                string_start = used - 1;
+                in_string = true;
+            }
+        }
+        position += count;
+    }
+    return complete;
+}
+
+static struct rollout *rollout_for(const struct stat *st)
+{
+    size_t bucket = (st->st_ino ^ (ino_t)st->st_dev) % FILE_BUCKETS;
+    for (struct rollout *r = watch.files[bucket]; r; r = r->next) {
+        if (r->ino == st->st_ino && r->dev == st->st_dev &&
+            r->born == st->st_birthtimespec.tv_sec &&
+            r->born_nsec == st->st_birthtimespec.tv_nsec) return r;
+    }
+    struct rollout *r = calloc(1, sizeof *r);
+    if (!r) return NULL;
+    r->ino = st->st_ino;
+    r->dev = st->st_dev;
+    r->born = st->st_birthtimespec.tv_sec;
+    r->born_nsec = st->st_birthtimespec.tv_nsec;
+    r->require_timestamp = older(st->st_birthtimespec, watch.started);
+    r->next = watch.files[bucket];
+    watch.files[bucket] = r;
+    return r;
+}
+
+static bool rollout_name(const char *name)
+{
+    size_t len = strlen(name);
+    return len > 14 && !memcmp(name, "rollout-", 8) &&
+           !strcmp(name + len - 6, ".jsonl");
+}
+
+static void update_file(const char *, const struct stat *, bool);
+static void flush(void *);
+
+static void appended(void *context)
+{
+    struct write_watch *w = context;
+    if (!w->source) return;
+    update_file(w->path, NULL, false);
+    flush(NULL);
+}
+
+static void unwatch(struct write_watch *w)
+{
+    if (w->source) {
+        dispatch_source_cancel(w->source);
+        dispatch_release(w->source);
+    }
+    free(w->path);
+    *w = (struct write_watch){0};
+}
+
+static void subscribe_file(struct write_watch *w)
+{
+    int fd = open(w->path, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return;
+    w->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, fd,
+        DISPATCH_VNODE_WRITE | DISPATCH_VNODE_EXTEND, watch.queue);
+    if (!w->source) { close(fd); return; }
+    dispatch_set_context(w->source, w);
+    dispatch_source_set_event_handler_f(w->source, appended);
+    dispatch_source_set_cancel_handler(w->source, ^{ close(fd); });
+    dispatch_activate(w->source);
+}
+
+static void track(const char *path, struct rollout *file, struct timespec modified, bool baseline)
+{
+    struct write_watch *slot = watch.writes;
+    for (size_t i = 0; i < WRITE_WATCHES; i++) {
+        struct write_watch *w = watch.writes+i;
+        if (w->file == file && !strcmp(path, w->path)) {
+            w->modified = modified;
+            return;
+        }
+        if (older(w->modified, slot->modified)) slot = w;
+    }
+    if (older(modified, slot->modified)) return;
+    char *name = strdup(path);
+    if (!name) return;
+    unwatch(slot);
+    slot->path = name;
+    slot->file = file;
+    slot->modified = modified;
+    if (!baseline) subscribe_file(slot);
+}
+
+static void update_file(const char *path, const struct stat *initial_stat, bool baseline)
+{
+    const char *slash = strrchr(path, '/');
+    if (!rollout_name(slash ? slash + 1 : path)) return;
+
+    struct stat st;
+    if (!initial_stat) {
+        if (lstat(path, &st) != 0) return;
+        initial_stat = &st;
+    }
+    if (!S_ISREG(initial_stat->st_mode)) return;
+    if (baseline && !older(initial_stat->st_mtimespec, watch.started)) return;
+
+    struct rollout *r = rollout_for(initial_stat);
+    if (!r) return;
+    track(path, r, initial_stat->st_mtimespec, baseline);
+    if (baseline) {
+        r->baseline = true;
+        r->offset = initial_stat->st_size;
+        return;
+    }
+    if (r->offset == initial_stat->st_size) return;
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    if (fstat(fd, &st) != 0 || st.st_dev != r->dev || st.st_ino != r->ino) goto done;
+    if (st.st_size < r->offset) {
+        r->offset = 0;
+        r->baseline = r->ignored = r->skip_line = false;
+        r->session = NULL;
+        r->require_timestamp = true;
+    }
+    if (r->ignored) {
+        r->offset = st.st_size;
+        goto done;
+    }
+
+    if (!r->session) {
+        /* A newly opened existing file only needs its metadata from byte zero. */
+        off_t header_end = read_lines(r, fd, 0, st.st_size, true);
+        if (r->ignored) r->offset = st.st_size;
+        if (!header_end || !r->session) goto done;
+        if (r->offset < header_end) r->offset = header_end;
+    }
+
+    if (r->baseline && r->offset > 0) {
+        char last;
+        if (pread(fd, &last, 1, r->offset - 1) != 1) goto done;
+        r->skip_line = last != '\n';
+        r->baseline = false;
+    }
+    r->offset = read_lines(r, fd, r->offset, st.st_size, false);
+
+done:
+    close(fd);
+}
+
+static void scan(char *path, bool baseline)
+{
+    char *paths[] = {path, NULL};
+    FTS *tree = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+    if (!tree) return;
+    FTSENT *entry;
+    while ((entry = fts_read(tree))) {
+        if (entry->fts_info == FTS_F) update_file(entry->fts_path, entry->fts_statp, baseline);
+    }
+    fts_close(tree);
+}
+
+static void flush(void *unused)
+{
+    (void)unused;
+    static const char *const names[] = {"", "running", "waiting", "done", "error", "cancel"};
+    bool retry = false;
+    for (struct session *s = watch.sessions; s; s = s->next) {
+        if (!s->dirty) continue;
+        if (s->state == s->sent && s->state <= WAITING) {
+            s->dirty = false;
+            continue;
+        }
+
+        char buffer[2 * ID_MAX + 24];
+        bool has_turn = (s->state == DONE || s->state == ERROR) && s->turn[0];
+        int len = snprintf(buffer, sizeof buffer, "event %s %s%s%s\n", s->id, names[s->state],
+                           has_turn ? " " : "", has_turn ? s->turn : "");
+        ssize_t written;
+        do {
+            written = write(watch.fd, buffer, (size_t)len);
+        } while (written < 0 && errno == EINTR);
+
+        if (written < 0 && errno == EAGAIN) {
+            retry = true;
+            break;
+        }
+        s->dirty = false;
+        if (written == len) s->sent = s->state;
+    }
+
+    dispatch_source_set_timer(watch.retry, retry ? dispatch_time(DISPATCH_TIME_NOW, 100000000) :
+                              DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 20000000);
+}
+
+static void changes(ConstFSEventStreamRef stream, void *unused, size_t count, void *raw_paths,
+                    const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[])
+{
+    (void)stream;
+    (void)unused;
+    (void)ids;
+    char **paths = raw_paths;
+    const size_t len = strlen(watch.root);
+
+    for (size_t i = 0; i < count; i++) {
+        if (flags[i] & (kFSEventStreamEventFlagMustScanSubDirs |
+                        kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagUserDropped)) {
+            scan(watch.root, false);
+            break;
+        }
+        if (flags[i] & kFSEventStreamEventFlagHistoryDone) continue;
+        if (strncmp(paths[i], watch.root, len) || (paths[i][len] && paths[i][len] != '/'))
+            continue;
+        if (flags[i] & kFSEventStreamEventFlagItemIsFile) {
+            update_file(paths[i], NULL, false);
+        } else if ((flags[i] & kFSEventStreamEventFlagItemIsDir) &&
+                   (flags[i] & (kFSEventStreamEventFlagItemCreated |
+                                kFSEventStreamEventFlagItemRenamed))) {
+            scan(paths[i], false);
+        }
+    }
+    flush(NULL);
+}
+
+static void stop_stream(void *unused)
+{
+    (void)unused;
+    if (watch.stream) {
+        FSEventStreamStop(watch.stream);
+        FSEventStreamInvalidate(watch.stream);
+        FSEventStreamRelease(watch.stream);
+        watch.stream = NULL;
+    }
+    for (size_t i = 0; i < WRITE_WATCHES; i++) unwatch(watch.writes+i);
+    if (watch.retry) dispatch_source_cancel(watch.retry);
+}
+
+void codex_stop(void)
+{
+    if (!watch.queue) return;
+    dispatch_sync_f(watch.queue, NULL, stop_stream);
+    if (watch.retry) dispatch_release(watch.retry);
+    dispatch_release(watch.queue);
+    for (size_t i = 0; i < FILE_BUCKETS; i++) {
+        while (watch.files[i]) {
+            struct rollout *r = watch.files[i];
+            watch.files[i] = r->next;
+            free(r);
+        }
+    }
+    while (watch.sessions) {
+        struct session *s = watch.sessions;
+        watch.sessions = s->next;
+        free(s);
+    }
+    free(watch.root);
+    memset(&watch, 0, sizeof watch);
+}
+
+bool codex_start(const char *sessions_path, int fd)
+{
+    if (watch.queue || !sessions_path || fd < 0) return false;
+
+    char *root = realpath(sessions_path, NULL);
+    struct stat st;
+    if (!root || stat(root, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        free(root);
+        return false;
+    }
+
+    watch.queue = dispatch_queue_create("keyboard.codex.events", DISPATCH_QUEUE_SERIAL);
+    if (!watch.queue) {
+        free(root);
+        return false;
+    }
+    watch.root = root;
+    watch.fd = fd;
+    watch.retry = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, watch.queue);
+    if (!watch.retry) goto failed;
+    dispatch_source_set_event_handler_f(watch.retry, flush);
+    dispatch_activate(watch.retry);
+
+    FSEventStreamEventId since = FSEventsGetCurrentEventId();
+    if (clock_gettime(CLOCK_REALTIME, &watch.started) != 0) goto failed;
+    struct tm utc;
+    char time[24];
+    if (!gmtime_r(&watch.started.tv_sec, &utc) ||
+        !strftime(time, sizeof time, "%Y-%m-%dT%H:%M:%S", &utc)) goto failed;
+    snprintf(time + 19, sizeof time - 19, "Z");
+    watch.timestamp = timestamp(time, 20) + (uint64_t)watch.started.tv_nsec / 1000000;
+
+    scan(root, true);
+    dispatch_sync(watch.queue, ^{
+        for (size_t i = 0; i < WRITE_WATCHES; i++) {
+            struct write_watch *w = watch.writes+i;
+            if (!w->path) continue;
+            subscribe_file(w);
+            update_file(w->path, NULL, false);
+        }
+        flush(NULL);
+    });
+
+    CFStringRef directory = CFStringCreateWithFileSystemRepresentation(kCFAllocatorDefault, root);
+    if (!directory) goto failed;
+    CFArrayRef paths = CFArrayCreate(kCFAllocatorDefault, (const void **)&directory, 1,
+                                     &kCFTypeArrayCallBacks);
+    CFRelease(directory);
+    if (!paths) goto failed;
+
+    watch.stream = FSEventStreamCreate(kCFAllocatorDefault, changes, NULL, paths, since, 0.2,
+        kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
+    CFRelease(paths);
+    if (!watch.stream) goto failed;
+    FSEventStreamSetDispatchQueue(watch.stream, watch.queue);
+    if (!FSEventStreamStart(watch.stream)) goto failed;
+    return true;
+
+failed:
+    codex_stop();
+    return false;
+}
