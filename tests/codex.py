@@ -28,6 +28,25 @@ def event(kind, turn, **extra):
     return line("event_msg", type=kind, turn_id=turn, root_turn_id=turn, **extra)
 
 
+def ask_async(call):
+    return line("response_item", type="function_call", status="completed",
+                name="request_user_input_async", call_id=call, arguments="{}")
+
+
+def receipt(call, accepted=True):
+    return line("response_item", type="function_call_output", call_id=call,
+                output=json.dumps({"accepted": accepted}, separators=(",", ":")))
+
+
+def reply(call, count=1, role="user", tool="request_user_input_async", size=400):
+    items = [{"questionItemId": json.dumps([tool, call, i], separators=(",", ":")),
+              "question": "Example?", "answer": "x" * size} for i in range(count)]
+    text = ("<send_user_message_question_reply>\n" + json.dumps(items, separators=(",", ":"))
+            + "\n</send_user_message_question_reply>\n")
+    return line("response_item", type="message", role=role,
+                content=[{"type": "input_text", "text": text}])
+
+
 def append(path, *records):
     with path.open("ab") as stream:
         stream.writelines(records)
@@ -112,6 +131,47 @@ def main():
             append(edited, event("task_complete", "edited"))
             expect()
 
+            # The delivery acknowledgement can arrive in the same write as the request.
+            append(edited, event("task_started", "async", collaboration_mode_kind="default"),
+                   ask_async("one"), receipt("one"))
+            expect("event editor waiting")
+            append(edited, event("item_completed", "async", thread_id="editor"),
+                   line("response_item", type="message", role="user",
+                        content=[{"type":"input_text", "text":"one"}]),
+                   reply("mismatch"), reply("one", role="assistant"),
+                   reply("one", tool="other"), ask_async("two"), receipt("two"),
+                   reply("two"), reply("two"))
+            expect()
+            # A long, multi-question answer split over multiple file writes.
+            answer = reply("one", count=3, size=48000)
+            append(edited, answer[:2048])
+            expect()
+            append(edited, answer[2048:])
+            expect("event editor running")
+            append(edited, ask_async("rejected"), receipt("rejected", False))
+            expect()
+            append(edited, ask_async("unfinished"))
+            expect("event editor waiting")
+            append(edited, event("task_complete", "async"))
+            expect("event editor done async")
+            append(edited, event("task_started", "next"), ask_async("new"), receipt("new"))
+            expect("event editor waiting")
+            append(edited, reply("unfinished"))
+            expect()
+            append(edited, event("turn_aborted", "next", reason="interrupted"))
+            expect("event editor cancel")
+            append(edited, event("task_started", "mixed", collaboration_mode_kind="plan"),
+                   ask_async("async-question"), receipt("async-question"))
+            expect("event editor waiting")
+            append(edited, line("response_item", type="function_call", name="request_user_input",
+                                call_id="sync-question"), reply("async-question", size=2))
+            expect()
+            append(edited, line("response_item", type="function_call_output", call_id="sync-question"))
+            expect("event editor running")
+
+            append(edited, event("turn_aborted", "mixed", reason="interrupted"))
+            expect("event editor cancel")
+
             append(edited, event("task_started", "failed"))
             expect("event editor running")
             append(edited, event("error", "failed", message="Temporary network failure"))
@@ -124,6 +184,13 @@ def main():
             codex.codex_stop()
             assert codex.codex_start(os.fsencode(sessions), write_fd)
             expect()
+            # First new record after enabling the watcher can itself be a question.
+            append(old, ask_async("restart"), receipt("restart"))
+            expect("event editor waiting")
+            append(old, reply("restart"))
+            expect("event editor running")
+            codex.codex_stop()
+            assert codex.codex_start(os.fsencode(sessions), write_fd)
             append(edited, event("item_completed", "active-on-restart", thread_id="other"))
             expect()
             append(edited, event("item_completed", "active-on-restart", thread_id="editor"))

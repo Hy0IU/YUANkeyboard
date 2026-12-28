@@ -1,7 +1,7 @@
 """End-to-end local rollout -> service -> mock or (explicitly enabled) USB device."""
 from pathlib import Path
 import json, os, sqlite3, subprocess, sys, tempfile, time
-from codex import append, meta, event, line
+from codex import append, meta, event, line, ask_async, receipt, reply
 
 exe=Path(sys.argv[1]).resolve()
 hardware='--usb' in sys.argv
@@ -49,6 +49,21 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
             time.sleep(1)
         append(file,line('response_item',type='function_call_output',call_id='ask'))
         expect('running')
+        # A second desktop thread can ask while the first continues working.
+        other=sessions/'rollout-other.jsonl'
+        append(other,meta('secondary',thread_source='user'),event('task_started','other'),
+               ask_async('pending'),receipt('pending'))
+        expect('waiting')
+        if hardware: assert '30 240' in sample()
+        append(file,reply('pending'))
+        append(other,event('item_completed','other',thread_id='secondary'))
+        time.sleep(.4)
+        expect('waiting')
+        append(other,reply('pending',count=3))
+        expect('running')
+        if hardware: assert '148 153' in sample()
+        append(other,event('turn_aborted','other',reason='interrupted'))
+        expect('running',sessions=[{'id':'primary','state':'running'}])
         append(file,event('task_complete','turnA'))
         expect('done')
         if hardware: assert '85 220' in sample()

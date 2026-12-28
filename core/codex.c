@@ -16,10 +16,17 @@
 enum { ID_MAX = 80, FILE_BUCKETS = 256, TEXT_CAP = 16384, MAX_STRING = 256 };
 enum state { IDLE, RUNNING, WAITING, DONE, ERROR, CANCEL };
 
+struct question {
+    struct question *next;
+    bool async;
+    char call[ID_MAX + 1];
+};
+
 struct session {
     struct session *next;
     const struct rollout *owner;
-    char id[ID_MAX + 1], turn[ID_MAX + 1], call[ID_MAX + 1];
+    char id[ID_MAX + 1], turn[ID_MAX + 1];
+    struct question *pending;
     uint64_t timestamp;
     enum state state, sent;
     bool dirty, plan_mode;
@@ -65,7 +72,7 @@ struct span { const char *begin, *end; };
 
 static const char *skip_space(const char *p, const char *end)
 {
-    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
     return p;
 }
 
@@ -234,6 +241,132 @@ static void set_state(struct session *s, enum state state)
     s->dirty = true;
 }
 
+static void clear_questions(struct session *s)
+{
+    while (s->pending) {
+        struct question *q = s->pending;
+        s->pending = q->next;
+        free(q);
+    }
+}
+
+static void ask(struct session *s, const char *call, bool async)
+{
+    for (struct question *q = s->pending; q; q = q->next)
+        if (!strcmp(q->call, call)) return;
+    struct question *q = malloc(sizeof *q);
+    if (!q) return;
+    *q = (struct question){.next = s->pending, .async = async};
+    strcpy(q->call, call);
+    s->pending = q;
+    set_state(s, WAITING);
+}
+
+static void answer(struct session *s, const char *call, bool async)
+{
+    for (struct question **link = &s->pending; *link; link = &(*link)->next) {
+        struct question *q = *link;
+        if (q->async != async || strcmp(q->call, call)) continue;
+        *link = q->next;
+        free(q);
+        if (!s->pending) set_state(s, RUNNING);
+        return;
+    }
+}
+
+#define REPLY_TAG "<send_user_message_question_reply>"
+
+// Only the ASCII metadata prefix is needed. It contains one JSON string
+// inside another: message text -> questionItemId -> [tool, call_id, index].
+static struct span unquote(struct span string, char out[MAX_STRING])
+{
+    if (!string.begin || *string.begin != '"') return (struct span){0};
+    char *dst = out;
+    for (const char *p = string.begin + 1; p < string.end - 1 && dst < out + MAX_STRING; p++) {
+        if (*p != '\\') { *dst++ = *p; continue; }
+        if (++p >= string.end - 1) break;
+        if (*p == 'n' || *p == 'r' || *p == 't') *dst++ = ' ';
+        else if (*p == '"' || *p == '\\' || *p == '/') *dst++ = *p;
+        else break;
+    }
+    return (struct span){out, dst};
+}
+
+static bool reply_call(struct span text, char call[ID_MAX + 1])
+{
+    if (!text.begin || text.end - text.begin < (ptrdiff_t)sizeof REPLY_TAG ||
+        memcmp(text.begin, "\"" REPLY_TAG, sizeof REPLY_TAG)) return false;
+    char body[MAX_STRING], tuple[MAX_STRING];
+    struct span msg = unquote(text, body);
+    const char *p = skip_space(msg.begin + sizeof REPLY_TAG - 1, msg.end);
+    if (p == msg.end || *p++ != '[') return false;
+    // Desktop submits all questions from a call together, with the same call ID.
+    struct span first = {skip_space(p, msg.end), msg.end};
+    struct span id = unquote(member(first, "questionItemId"), tuple);
+    if (!id.begin || id.begin == id.end || *id.begin != '[') return false;
+    p = skip_space(id.begin + 1, id.end);
+    const char *end = skip_value(p, id.end);
+    if (!end || !string_is((struct span){p, end}, "request_user_input_async")) return false;
+    p = skip_space(end, id.end);
+    if (p == id.end || *p++ != ',') return false;
+    p = skip_space(p, id.end);
+    end = skip_value(p, id.end);
+    if (!end || !read_id((struct span){p, end}, call)) return false;
+    p = skip_space(end, id.end);
+    if (p == id.end || *p++ != ',') return false;
+    p = skip_space(p, id.end);
+    if (p == id.end || *p < '0' || *p > '9') return false;
+    while (p < id.end && *p >= '0' && *p <= '9') p++;
+    p = skip_space(p, id.end);
+    return p < id.end && *p++ == ']' && skip_space(p, id.end) == id.end;
+}
+
+static void receive_replies(struct session *s, struct span content)
+{
+    if (!content.begin || *content.begin != '[') return;
+    const char *p = content.begin + 1;
+    while ((p = skip_space(p, content.end)) < content.end && *p == '{') {
+        const char *end = skip_value(p, content.end);
+        if (!end) return;
+        struct span part = {p, end};
+        char call[ID_MAX + 1];
+        if (string_is(member(part, "type"), "input_text") &&
+            reply_call(member(part, "text"), call)) answer(s, call, true);
+        p = skip_space(end, content.end);
+        if (p == content.end || *p++ != ',') return;
+    }
+}
+
+static void response(struct session *s, struct span payload, struct span kind)
+{
+    if (string_is(kind, "message")) {
+        if (s->pending && string_is(member(payload, "role"), "user"))
+            receive_replies(s, member(payload, "content"));
+        return;
+    }
+    char call[ID_MAX + 1];
+    if (!read_id(member(payload, "call_id"), call)) return;
+    if (string_is(kind, "function_call_output")) {
+        // Async output is a delivery receipt. Only explicit rejection clears it.
+        answer(s, call, false);
+        if (s->pending) {
+            char buffer[MAX_STRING];
+            struct span output = member(payload, "output");
+            if (output.begin && *output.begin == '"') output = unquote(output, buffer);
+            if (literal(member(output, "accepted"), "false")) answer(s, call, true);
+        }
+        return;
+    }
+    if (!string_is(kind, "function_call")) return;
+    struct span ns = member(payload, "namespace");
+    if (ns.begin && !literal(ns, "null") && !string_is(ns, "message_user") &&
+        !string_is(ns, "functions")) return;
+    struct span name = member(payload, "name");
+    if (string_is(name, "request_user_input_async")) {
+        if (!string_is(member(payload, "status"), "failed")) ask(s, call, true);
+    } else if (s->plan_mode && string_is(name, "request_user_input")) ask(s, call, false);
+}
+
 static void consume_line(struct rollout *file, const char *line, size_t len, bool header)
 {
     const char *end = line + len;
@@ -261,23 +394,15 @@ static void consume_line(struct rollout *file, const char *line, size_t len, boo
 
     struct span kind = member(payload, "type");
     if (string_is(type, "response_item")) {
-        if (s->owner != file || (s->state != RUNNING && s->state != WAITING)) return;
-        char call[ID_MAX + 1];
-        if (!read_id(member(payload, "call_id"), call)) return;
-
-        if (s->state == WAITING && string_is(kind, "function_call_output") &&
-            !strcmp(call, s->call)) {
-            s->call[0] = '\0';
-            set_state(s, RUNNING);
-        } else if (s->state == RUNNING && s->plan_mode &&
-                   string_is(kind, "function_call") &&
-                   string_is(member(payload, "name"), "request_user_input")) {
-            struct span ns = member(payload, "namespace");
-            if (!ns.begin || literal(ns, "null") || string_is(ns, "message_user") ||
-                string_is(ns, "functions")) {
-                strcpy(s->call, call);
-                set_state(s, WAITING);
+        // A fresh async question can precede the first item_completed after startup.
+        if (s->state == IDLE && stamp && string_is(kind, "function_call")) {
+            response(s, payload, kind);
+            if (s->pending) {
+                s->owner = file;
+                s->timestamp = stamp;
             }
+        } else if (s->owner == file && (s->state == RUNNING || s->state == WAITING)) {
+            response(s, payload, kind);
         }
         return;
     }
@@ -301,7 +426,7 @@ static void consume_line(struct rollout *file, const char *line, size_t len, boo
         if (*turn && !strcmp(s->turn, turn)) return;
         s->owner = file;
         strcpy(s->turn, turn);
-        s->call[0] = '\0';
+        clear_questions(s);
         s->plan_mode = string_is(member(payload, "collaboration_mode_kind"), "plan");
         if (stamp) s->timestamp = stamp;
         set_state(s, RUNNING);
@@ -321,11 +446,12 @@ static void consume_line(struct rollout *file, const char *line, size_t len, boo
         struct span reason = member(payload, "reason");
         next = error.begin && *error.begin == '{' && !string_is(reason, "interrupted") &&
                !string_is(reason, "replaced") ? ERROR : CANCEL;
-    } else if (string_is(kind, "request_user_input") && s->state == RUNNING &&
+    } else if (string_is(kind, "request_user_input") && (s->state == RUNNING || s->state == WAITING) &&
                literal(member(payload, "is_blocking"), "true")) {
-        if (!read_id(member(payload, "call_id"), s->call))
-            read_id(member(payload, "item_id"), s->call);
-        set_state(s, WAITING);
+        char call[ID_MAX + 1];
+        if (!read_id(member(payload, "call_id"), call))
+            read_id(member(payload, "item_id"), call);
+        ask(s, call, false);
         return;
     } else {
         return;
@@ -333,7 +459,7 @@ static void consume_line(struct rollout *file, const char *line, size_t len, boo
     if (s->state >= DONE && !strcmp(turn, s->turn)) return;
     s->owner = NULL;
     strcpy(s->turn, turn);
-    s->call[0] = '\0';
+    clear_questions(s);
     if (stamp) s->timestamp = stamp;
     set_state(s, next);
 }
@@ -380,9 +506,15 @@ static off_t read_lines(struct rollout *file, int fd, off_t position, off_t size
                 } else if (elided) {
                     escaped = !escaped && character == '\\';
                 } else if (used - string_start > MAX_STRING) {
-                    used = string_start;
-                    memcpy(line + used, "\"~", 2);
-                    used += 2;
+                    if (!memcmp(line + string_start, "\"" REPLY_TAG, sizeof REPLY_TAG)) {
+                        // Keep the first item's ID even for arbitrarily long replies.
+                        used = string_start + MAX_STRING;
+                        while (line[used - 1] == '\\') used--;
+                    } else {
+                        used = string_start;
+                        memcpy(line + used, "\"~", 2);
+                        used += 2;
+                    }
                     elided = true;
                     escaped = !escaped && character == '\\';
                 } else {
@@ -640,6 +772,7 @@ void codex_stop(void)
     while (watch.sessions) {
         struct session *s = watch.sessions;
         watch.sessions = s->next;
+        clear_questions(s);
         free(s);
     }
     free(watch.root);

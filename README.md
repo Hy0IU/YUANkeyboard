@@ -4,7 +4,7 @@ YUANkeyboard 是一款 macOS 应用，通过 EM60 键盘四周的底灯显示 Co
 
 应用支持同时跟踪多个会话，直接调用键盘固件内置的灯效，无需刷写固件或修改键位。
 
-[下载 v0.1.3 · Apple Silicon](https://github.com/Hy0IU/YUANkeyboard/releases/download/v0.1.3/YUANkeyboard-0.1.3-macOS-arm64.zip) · [版本说明与校验文件](https://github.com/Hy0IU/YUANkeyboard/releases/tag/v0.1.3) · [从源码构建](#构建测试与性能)
+[下载 v0.1.4 · Apple Silicon](https://github.com/Hy0IU/YUANkeyboard/releases/download/v0.1.4/YUANkeyboard-0.1.4-macOS-arm64.zip) · [版本说明与校验文件](https://github.com/Hy0IU/YUANkeyboard/releases/tag/v0.1.4) · [从源码构建](#构建测试与性能)
 
 ![YUANkeyboard 概览，显示键盘连接、当前灯效、后台和登录项状态](docs/overview.png)
 
@@ -80,7 +80,9 @@ YUANkeyboard 是一款 macOS 应用，通过 EM60 键盘四周的底灯显示 Co
 
 **为什么有些审批请求或工具报错没有触发提醒？**
 
-应用根据 Codex Desktop 写入本地的事件判断任务状态。只有明确需要等待输入的事件才会触发等待灯。单次工具报错不会触发任务异常灯，手动中断会清除对应会话的状态。部分权限审批没有写入会话记录，因此无法识别。
+应用识别 Codex Desktop 的阻塞式提问、计划模式提问和异步提问。异步提问发出后，即使 Agent 继续执行，底灯也会保持琥珀色呼吸。系统的送达回执不会解除提醒。应用按会话和调用 ID 匹配回答，所有待答提问都收到回复后，才会恢复其他任务的灯效。任务结束或中断会清除该任务的等待状态。
+
+应用只处理后台启动后新增的记录。若提问发生在后台启动前，或权限审批没有写入本地会话记录，应用可能无法识别。单次工具报错也不会触发任务异常灯。
 
 **已经查看了回复，为什么提醒还在？**
 
