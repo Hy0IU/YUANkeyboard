@@ -17,11 +17,11 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
     env.pop('YK_NO_SOURCE',None)
     def ctl(*args):
         return subprocess.check_output([exe,'ctl',*args],env=env,text=True,timeout=7)
-    def expect(name,timeout=4):
+    def expect(name,timeout=4,sessions=None):
         deadline=time.monotonic()+timeout
         while time.monotonic()<deadline:
             state=json.loads(ctl('status'))
-            if state['active']==name:
+            if state['active']==name and (sessions is None or state['sessions']==sessions):
                 print(name,flush=True)
                 return
             time.sleep(.06)
@@ -52,10 +52,11 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         append(file,event('task_complete','turnA'))
         expect('done')
         if hardware: assert '85 220' in sample()
-        expect('unread',5)
+        expect('idle',7,sessions=[{'id':'primary','state':'unread'}])
+        if hardware: assert sample()==original
         db.execute("UPDATE thread_read_receipts SET first_unread_turn=NULL")
         db.commit()
-        expect('idle')
+        expect('idle',sessions=[])
         append(file,event('task_started','turnB'),event('task_complete','turnB',error={'type':'test'}))
         expect('error')
         if hardware:

@@ -32,7 +32,7 @@ struct Snapshot: Codable {
     static let defaults: [String: Light] = [
         "running": Light(hue: 148, sat: 153, brightness: 153, speed: 125, seconds: 3, dim: 48),
         "waiting": Light(hue: 30, sat: 240, brightness: 204, speed: 160, seconds: 3, dim: 48),
-        "done": Light(hue: 85, sat: 220, brightness: 153, speed: 80, seconds: 3, dim: 51),
+        "done": Light(hue: 85, sat: 220, brightness: 153, speed: 80, seconds: 5, dim: 51),
         "error": Light(hue: 0, sat: 240, brightness: 180, speed: 95, seconds: 10, dim: 60)
     ]
     private static let queue = DispatchQueue(label: "app.yuankeyboard.local")

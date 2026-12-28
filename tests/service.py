@@ -49,22 +49,25 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         assert not status()['preview']
         send('resume')
         config=status()['lights']
+        assert config['done']['seconds']==5
         config['done']['seconds']=1
         send('save '+' '.join(str(i) for l in config.values() for i in l.values()))
         send('event s done turn')
         assert status()['active']=='done'
         time.sleep(1.15)
-        assert status()['active']=='unread'
+        after=status()
+        assert after['active']=='idle' and after['sessions']==[{'id':'s','state':'unread'}]
         db.execute("UPDATE thread_read_receipts SET first_unread_turn=NULL,last_published_turn='wrong'")
         db.commit()
         time.sleep(.5)
-        assert status()['active']=='unread'
+        after=status()
+        assert after['active']=='idle' and after['sessions']==[{'id':'s','state':'unread'}]
         db.execute("UPDATE thread_read_receipts SET last_published_turn='turn'")
         db.commit()
         for _ in range(30):
-            if status()['active']=='idle': break
+            if not status()['sessions']: break
             time.sleep(.05)
-        assert status()['active']=='idle'
+        assert not status()['sessions']
         for s in ['bogus','ack','resume x','save bad','event x garbage','preview running 1 2 300 4 5 6','event s running\nstop']:
             send(s,False)
         stop()

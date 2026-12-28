@@ -7,7 +7,7 @@ const enum State keys[]={RUNNING,WAITING,DONE,ERROR_NEW};
 
 void model_init(Model *m) {
     *m=(Model){.lights={{148,153,153,125,3,48},{30,240,204,160,3,48},
-                         {85,220,153,80,3,51},{0,240,180,95,10,60}}};
+                         {85,220,153,80,5,51},{0,240,180,95,10,60}}};
 }
 
 bool valid_id(const char *id) {
@@ -93,14 +93,17 @@ static int index_of(enum State s) {
 }
 enum State model_active(const Model *m) {
     enum State best=IDLE;
-    for (size_t i=0;i<m->count;i++)
-        if (m->sessions[i].state>best) best=m->sessions[i].state;
+    for (size_t i=0;i<m->count;i++) {
+        enum State state=m->sessions[i].state;
+        // Completed, unread tasks stay in the session list only.
+        if (state!=UNREAD && state>best) best=state;
+    }
     return best;
 }
 static int64_t earlier(int64_t a,int64_t b) {return a<b?a:b;}
 bool model_preview(Model *m, enum State key, Light value, bool update, int64_t now) {
     if (update && (m->demo==IDLE || now>=m->extended)) return false;
-    if (!update || key!=m->demo || !terminal(key) ||
+    if (!update || key!=m->demo || key!=ERROR_NEW ||
         value.seconds!=m->preview.seconds || value.brightness!=m->preview.brightness) {
         m->started=now;
     } else if (value.dim!=m->preview.dim || value.speed!=m->preview.speed) {
@@ -110,7 +113,9 @@ bool model_preview(Model *m, enum State key, Light value, bool update, int64_t n
     m->demo=key;
     m->preview=value;
     int64_t change=m->started+1000*value.seconds;
-    m->extended=terminal(key) ? (now>change?now:change)+6000 : now+10000;
+    if (key==DONE) m->extended=change;
+    else if (key==ERROR_NEW) m->extended=(now>change?now:change)+6000;
+    else m->extended=now+10000;
     return true;
 }
 // Returns the next absolute monotonic deadline. No periodic idle timer.
@@ -125,10 +130,9 @@ int64_t model_tick(Model *m,int64_t now) {
     }
     if (m->demo) {
         int64_t end=m->extended;
-        if (terminal(m->demo)) {
+        if (m->demo==ERROR_NEW) {
             int64_t change=m->started+1000*m->preview.seconds;
             if (now<change) wake=earlier(wake,change);
-
         }
         if (now>=end) m->demo=IDLE;
         else wake=earlier(wake,end);
@@ -139,6 +143,7 @@ Output model_output(const Model *m,int64_t now) {
     enum State s=m->demo ? m->demo : (m->paused ? IDLE : model_active(m));
     if (!s) return (Output){0};
     Light l=m->demo ? m->preview : m->lights[index_of(s)];
-    bool solid=(s==DONE || s==ERROR_NEW) && (!m->demo || now<m->started+1000*l.seconds);
-    return (Output){true,solid,l.hue,l.sat,terminal(s)&&!solid?l.dim:l.brightness,l.speed};
+    bool solid=s==DONE || (s==ERROR_NEW && (!m->demo || now<m->started+1000*l.seconds));
+    bool dim=s==ERROR_UNREAD || (s==ERROR_NEW && !solid);
+    return (Output){true,solid,l.hue,l.sat,dim?l.dim:l.brightness,l.speed};
 }

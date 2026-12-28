@@ -38,12 +38,15 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
             self.render()
             self.window.contentView!.layoutSubtreeIfNeeded()
             let fields = descendants(self.body).compactMap { $0 as? NumberField }
-            precondition(fields.count==4)
-            type(fields[2],"19")
+            precondition(fields.count==2)
+            type(fields[1],"19")
             precondition(self.draftLights["done"]!.seconds==19)
-            type(fields[2],"61")
+            type(fields[1],"61")
             self.window.makeFirstResponder(nil)
-            precondition(fields[2].stringValue=="19")
+            precondition(fields[1].stringValue=="19")
+            self.lightKey = "error"
+            self.render()
+            precondition(descendants(self.body).compactMap { $0 as? NumberField }.count==4)
             self.lightKey = "running"
             self.render()
             self.window.contentView!.layoutSubtreeIfNeeded()

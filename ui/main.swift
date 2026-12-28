@@ -358,7 +358,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let lightName = isPreviewing ? "正在预览" : online ? active.name : snapshot?.paused == true ? "联动已暂停" : deviceName
         let lightDetail = online ? "当前灯光" : "键盘状态"
         let activeKey = snapshot?.active ?? "idle"
-        let settingsKey = activeKey == "unread" ? "done" : activeKey == "errorUnread" ? "error" : activeKey
+        let settingsKey = activeKey == "errorUnread" ? "error" : activeKey
         let tone: NSColor
         if online, let l = savedLights[settingsKey] {
             tone = NSColor(hue: CGFloat(l.hue) / 255, saturation: CGFloat(l.sat) / 255, brightness: 1, alpha: 1)
@@ -455,15 +455,20 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         activeColorWell = colorWell
         let colorRow = stack(.horizontal, 12, [label("颜色", weight: .medium), gap(), colorWell])
-        let solidFirst = selectedKey == "done" || selectedKey == "error"
-        let brightness = slider(solidFirst ? "常亮亮度" : "亮度", field: \.brightness, key: selectedKey,
-                                light: light)
-        let speed = slider("呼吸速度", field: \.speed, key: selectedKey, light: light)
-        let controls = stack(.vertical, 13, [colorRow, brightness, speed])
-        for control in [colorRow, brightness, speed] { fullWidth(control, in: controls) }
-        let lighting = card(controls)
-        var views: [NSView] = [heading, choices, lighting]
-        if solidFirst {
+        let completed = selectedKey == "done"
+        let error = selectedKey == "error"
+        let brightness = slider(completed || error ? "常亮亮度" : "亮度", field: \.brightness,
+                                key: selectedKey, light: light)
+        let lastControl = completed
+            ? slider("常亮时长", field: \.seconds, key: selectedKey, light: light)
+            : slider("呼吸速度", field: \.speed, key: selectedKey, light: light)
+        let controls = stack(.vertical, 13, [colorRow, brightness, lastControl])
+        for control in [colorRow, brightness, lastControl] { fullWidth(control, in: controls) }
+        var views: [NSView] = [heading, choices, card(controls)]
+        if completed {
+            views.append(label("常亮结束后，显示其他任务的灯效或恢复原有灯光。未读提醒保留在「会话」中。",
+                               size: 12, color: .secondaryLabelColor))
+        } else if error {
             let hold = slider("常亮时长", field: \.seconds, key: selectedKey, light: light)
             let dim = slider("低亮度", field: \.dim, key: selectedKey, light: light)
             let phases = stack(.vertical, 12, [
