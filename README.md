@@ -4,11 +4,9 @@ YUANkeyboard 是一款 macOS 应用，通过 EM60 键盘四周的底灯显示 Co
 
 应用支持同时跟踪多个会话，直接调用键盘固件内置的灯效，无需刷写固件或修改键位。
 
-[下载 v0.1.2 · Apple Silicon](https://github.com/Hy0IU/YUANkeyboard/releases/download/v0.1.2/YUANkeyboard-0.1.2-macOS-arm64.zip) · [版本说明与校验文件](https://github.com/Hy0IU/YUANkeyboard/releases/tag/v0.1.2) · [从源码构建](#构建测试与性能)
+[下载 v0.1.3 · Apple Silicon](https://github.com/Hy0IU/YUANkeyboard/releases/download/v0.1.3/YUANkeyboard-0.1.3-macOS-arm64.zip) · [版本说明与校验文件](https://github.com/Hy0IU/YUANkeyboard/releases/tag/v0.1.3) · [从源码构建](#构建测试与性能)
 
 ![YUANkeyboard 概览，显示键盘连接、当前灯效、后台和登录项状态](docs/overview.png)
-
-> 本文介绍 v0.1.3 的灯效行为。上方提供的 v0.1.2 下载包仍使用旧版完成提醒。
 
 ## 兼容性
 
