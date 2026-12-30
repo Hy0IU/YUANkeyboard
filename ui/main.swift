@@ -45,18 +45,6 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private let sidebarStatus = label("正在连接…", size: 11, color: .secondaryLabelColor)
     private let notice = label("", size: 12, color: .secondaryLabelColor)
     private var navigation: [Page: Choice] = [:]
-    private let agentName = "app.yuankeyboard.background.plist"
-    private lazy var loginService = SMAppService.agent(plistName: agentName)
-    private var currentLoginStatus: SMAppService.Status {
-        let status = loginService.status
-        guard status == .notFound else { return status }
-        // Before first registration macOS may have no background item record.
-        let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
-        let plist = contents.appendingPathComponent("Library/LaunchAgents/\(agentName)")
-        let core = contents.appendingPathComponent("MacOS/yk-core")
-        return FileManager.default.isReadableFile(atPath: plist.path) &&
-            FileManager.default.isExecutableFile(atPath: core.path) ? .notRegistered : .notFound
-    }
     private var loginStatus: SMAppService.Status = .notRegistered
     private var page: Page = .overview
     private var lightKey = "running"
@@ -86,8 +74,12 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.center()
-        loginStatus = currentLoginStatus
         setupInterface()
+#if !UI_TEST
+        do { try LoginItem.refreshIfNeeded() }
+        catch { notice.stringValue = "登录项更新失败，请重新开启登录时自动启动。" }
+#endif
+        loginStatus = LoginItem.status
         render()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -98,7 +90,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        let current = currentLoginStatus
+        let current = LoginItem.status
         if current != loginStatus {
             loginStatus = current
             if page == .overview { render() }
@@ -352,14 +344,13 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let enable = sender.state == .on
         sender.isEnabled = false
         do {
-            if enable { try loginService.register() }
-            else { try loginService.unregister() }
+            try LoginItem.setEnabled(enable)
             notice.stringValue = ""
         } catch {
             let code = (error as NSError).code
             notice.stringValue = "登录项更新失败（\(code)），请检查系统设置中的登录项与扩展。"
         }
-        loginStatus = currentLoginStatus
+        loginStatus = LoginItem.status
         if enable && loginStatus == .requiresApproval { notice.stringValue = "" }
         if enable && loginStatus == .notRegistered && notice.stringValue.isEmpty {
             notice.stringValue = "系统尚未确认登录项，请检查登录项与扩展。"
@@ -410,7 +401,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         let eventDetail: String
         if let snapshot {
-            eventDetail = snapshot.source ? "正在监听本机 Codex Desktop 的新事件" : "事件源未就绪，请打开 Codex 后重启后台"
+            eventDetail = snapshot.source ? "正在监听本机 Codex Desktop 的新事件" : "等待 Codex 会话目录就绪，后台会自动重试"
         } else {
             eventDetail = "启用后从本机 Codex Desktop 读取会话状态和已读标记"
         }
@@ -728,6 +719,17 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
 }
 
 MainActor.assumeIsolated {
+    if CommandLine.arguments.dropFirst().first == "--refresh-login-item" {
+        let before = LoginItem.status
+        do {
+            try LoginItem.refreshIfNeeded()
+            print("Login item status: \(before.rawValue) -> \(LoginItem.status.rawValue)")
+            exit(LoginItem.status == .enabled ? 0 : 1)
+        } catch {
+            print("Login item error: \(error)")
+            exit(1)
+        }
+    }
     let app = NSApplication.shared
     let settings = Settings()
     app.setActivationPolicy(.regular)

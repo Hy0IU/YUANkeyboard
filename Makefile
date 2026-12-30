@@ -26,7 +26,7 @@ app: build/yk-core build/YUANkeyboard build/AppIcon.icns
 	cp scripts/Info.plist $(APP)/Contents/Info.plist
 	cp build/AppIcon.icns $(APP)/Contents/Resources/
 	cp build/yk-core build/YUANkeyboard $(BIN)/
-	codesign --force --sign - $(BIN)/yk-core
+	codesign --force --sign - --identifier app.yuankeyboard.core $(BIN)/yk-core
 	codesign --force --sign - $(APP)
 	codesign --verify --deep --strict $(APP)
 
@@ -44,6 +44,6 @@ build/read: em60-read.c em60-hid.h | build
 .PHONY: check
 check: app test
 	sh tests/client.sh
-	python3 tests/login.py
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/login.py
 	python3 tests/snapshot.py
 	python3 tests/ui_preview.py

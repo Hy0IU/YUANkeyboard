@@ -368,17 +368,28 @@ static int serve(void) {
         if (!device_start(events[1])) return 1;
         device_refresh();
     }
-    source_ok=!getenv("YK_NO_SOURCE") && codex_start(sessions,events[1],restore_completion);
-    incoming(); // Apply startup events before the first status request.
-    if (source_ok) {
-        // Never carry an unconfirmed, stale arm into a future turn.
-        for (size_t i=model.count;i--;) {
-            const Session *s=model.sessions+i;
-            if (s->priority==ARMED && s->state==IDLE) priority_change(s->id,ARMED,NORMAL);
-        }
-    }
+    // Login may precede the Codex directory or the FSEvents service. Only
+    // schedule retries while disconnected. A healthy watcher stays event-driven.
+    int64_t retry=getenv("YK_NO_SOURCE")?INT64_MAX:0;
+    int delay=1000;
     while (!stopping) {
+        if (millis()>=retry) {
+            source_ok=codex_start(sessions,events[1],restore_completion);
+            if (!source_ok) {
+                retry=millis()+delay;
+                delay=delay<30000?delay*2:60000;
+            } else {
+                retry=INT64_MAX;
+                incoming(); // Apply startup events before the first status request.
+                // Never carry an unconfirmed, stale arm into a future turn.
+                for (size_t i=model.count;i--;) {
+                    const Session *s=model.sessions+i;
+                    if (s->priority==ARMED && s->state==IDLE) priority_change(s->id,ARMED,NORMAL);
+                }
+            }
+        }
         int64_t deadline=advance();
+        if (retry<deadline) deadline=retry;
         int64_t wait=deadline-millis();
         if (wait<0) wait=0;
         struct timespec timeout={wait/1000,wait%1000*1000000};

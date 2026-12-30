@@ -69,6 +69,6 @@ s=s.replace('app.setActivationPolicy(.regular)','app.setActivationPolicy(.access
 app=out/'Snapshot.app'
 shutil.copytree('build/YUANkeyboard.app',app,dirs_exist_ok=True)
 binary=app/'Contents/MacOS/YUANkeyboard'
-subprocess.run(['swiftc','ui/Client.swift','ui/Controls.swift',out/'main.swift','-o',binary],check=True,timeout=45)
+subprocess.run(['swiftc','-DUI_TEST','ui/Client.swift','ui/Login.swift','ui/Controls.swift',out/'main.swift','-o',binary],check=True,timeout=45)
 subprocess.run(['codesign','--force','--sign','-',app],check=True)
 subprocess.run([binary],check=True,timeout=15)
