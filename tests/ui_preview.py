@@ -27,6 +27,46 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
             editor.selectAll(nil)
             editor.insertText(text, replacementRange: editor.selectedRange())
         }
+        func testSave(_ value: NumberField, _ slider: ValueSlider) {
+            // Exercise both AppKit routes without ever saving real keyboard settings.
+            guard ProcessInfo.processInfo.environment["YK_MOCK"]=="1" else { exit(0) }
+            let enter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r",
+                charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+            type(value, "45")
+            type(value, "101")
+            self.window.sendEvent(enter)
+            precondition(!self.isBusy && value.currentEditor() != nil)
+            type(value, "")
+            self.window.sendEvent(enter)
+            precondition(!self.isBusy && value.currentEditor() != nil)
+            type(value, "54")
+            precondition(value.currentEditor() != nil)
+            self.window.sendEvent(enter)
+            precondition(self.isBusy && value.currentEditor()==nil)
+            Client.status { saved in
+                precondition(saved?.lights["running"]?.brightness==138)
+                precondition(saved?.lights["done"]?.seconds==19)
+                precondition(self.saveButton?.isEnabled==false)
+                slider.integerValue=175
+                slider.sendAction(slider.action, to:slider.target)
+                precondition(self.saveButton?.isEnabled==true)
+                self.window.makeFirstResponder(slider)
+                let keypad = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.numericPad],
+                    timestamp: 0, windowNumber: self.window.windowNumber, context: nil, characters: "\u{3}",
+                    charactersIgnoringModifiers: "\u{3}", isARepeat: false, keyCode: 76)!
+                self.window.sendEvent(keypad)
+                DispatchQueue.main.asyncAfter(deadline: .now()+0.4) {
+                    Client.status { updated in
+                        precondition(updated?.lights["running"]?.brightness==175)
+                        precondition(self.saveButton?.isEnabled==false)
+                        self.select(.sessions)
+                        precondition(self.window.saveOnReturn==nil)
+                        exit(0)
+                    }
+                }
+            }
+        }
         Client.status { initial in
             let state = initial!
             self.snapshot = state
@@ -53,6 +93,10 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
             let controls = descendants(self.body)
             let value = controls.compactMap { $0 as? NumberField }[0]
             let slider = controls.compactMap { $0 as? ValueSlider }[0]
+            if ProcessInfo.processInfo.environment["ENTER_TEST"]=="1" {
+                testSave(value,slider)
+                return
+            }
             self.previewLight()
             DispatchQueue.main.asyncAfter(deadline: .now()+0.5) {
                 precondition(self.isPreviewing)
@@ -105,6 +149,10 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
             assert app.wait(timeout=10)==0
         assert not status()['preview'] and status()['lights']==initial['lights']
         print('Live editor, slider, range validation, cancellation and unsaved settings passed.')
+        if not usb:
+            subprocess.run([out/'test'],env=dict(env,ENTER_TEST='1'),check=True,timeout=15)
+            assert status()['lights']['running']['brightness']==175
+            print('Return in editor, invalid input, slider and page scoping passed.')
     finally:
         if usb and status()['preview']: ctl('cancelpreview')
         if not usb: ctl('stop')

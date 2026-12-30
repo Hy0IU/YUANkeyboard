@@ -1,5 +1,23 @@
 import AppKit
+import Carbon.HIToolbox
 import ServiceManagement
+
+// Route Return before AppKit gives it to the field editor or focused slider.
+// Only the light settings page installs an action. Leave IME confirmation alone.
+private final class SettingsWindow: NSWindow {
+    var saveOnReturn: (() -> Void)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, let saveOnReturn, attachedSheet == nil,
+           event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter,
+           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+           (firstResponder as? NSTextView)?.hasMarkedText() != true {
+            if !event.isARepeat { saveOnReturn() }
+            return
+        }
+        super.sendEvent(event)
+    }
+}
 
 private enum Page: String, CaseIterable {
     case overview = "概览"
@@ -38,7 +56,7 @@ private struct LightState {
 
 @MainActor
 private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 876, height: 626),
+    private let window = SettingsWindow(contentRect: CGRect(x: 0, y: 0, width: 876, height: 626),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
     private let body = NSView()
@@ -62,6 +80,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var savedLights = Client.defaults
     private var draftLights = Client.defaults
     private var refreshTimer: Timer?
+    private var lightFields: [NumberField] = []
     private weak var saveButton: Button?
     private weak var previewButton: Button?
     private weak var stopPreviewButton: Button?
@@ -261,6 +280,8 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let scrollPosition = preserveScroll ? pageScroll?.contentView.bounds.origin : nil
         if activeColorWell?.isActive == true { activeColorWell?.deactivate() }
         navigation.forEach { $0.value.chosen = $0.key == page }
+        window.saveOnReturn = nil
+        lightFields.removeAll()
         body.subviews.forEach { $0.removeFromSuperview() }
         let content: NSView
         switch page {
@@ -447,7 +468,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func lightSettings() -> NSView {
-        let heading = section("灯效", detail: snapshot == nil ? "请先在概览中启用后台，再预览或保存灯效。" : "开启实机预览后，调整会同步到键盘。点击保存才会记住设置。")
+        let heading = section("灯效", detail: snapshot == nil ? "请先在概览中启用后台，再预览或保存灯效。" : "开启实机预览后，调整会同步到键盘。按回车键或点击「保存设置」即可保存。")
         let selectedKey = lightKey
         let light = draftLights[selectedKey] ?? Client.defaults[selectedKey]!
         let states = LightState.order.map { key -> Choice in
@@ -517,6 +538,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let preview = Button("实机预览") { [weak self] in self?.previewLight() }
         let stopPreview = Button("停止预览") { [weak self] in self?.run("cancelpreview") }
         let save = Button("保存设置") { [weak self] in self?.saveLights() }
+        window.saveOnReturn = { [weak self] in self?.saveLights() }
         previewButton = preview
         stopPreviewButton = stopPreview
         saveButton = save
@@ -553,6 +575,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
             value?.display(units(number))
             apply(number)
         }
+        lightFields.append(value)
         value.changed = { [weak slider] number in
             let raw = seconds ? number : (number * 255 + 50) / 100
             slider?.integerValue = raw
@@ -630,7 +653,16 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func saveLights() {
-        guard !isBusy else { return }
+        guard page == .lights, snapshot != nil, !isBusy else { return }
+        if let editor = window.firstResponder as? NSTextView,
+           let field = lightFields.first(where: { $0.currentEditor() === editor }) {
+            guard field.applyInput(editor.string) else {
+                notice.stringValue = field.toolTip ?? "请输入有效的数值。"
+                return
+            }
+            guard window.makeFirstResponder(nil) else { return }
+        }
+        guard draftLights != savedLights else { return }
         cancelUpdates()
         let settings = draftLights
         isBusy = true

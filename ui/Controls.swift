@@ -295,16 +295,22 @@ final class NumberField: NSTextField, NSTextFieldDelegate {
     }
 
     func controlTextDidChange(_ notification: Notification) {
-        let input = stringValue.trimmingCharacters(in: .whitespaces)
+        _ = applyInput(stringValue)
+    }
+
+    func applyInput(_ text: String) -> Bool {
+        let input = text.trimmingCharacters(in: .whitespaces)
         guard input.utf8.allSatisfy({ (48...57).contains($0) }),
               let number = Int(input), range.contains(number) else {
             textColor = input.isEmpty ? .labelColor : .systemRed
-            return
+            return false
         }
         textColor = .labelColor
-        if number == lastValue { return }
-        lastValue = number
-        changed?(number)
+        if number != lastValue {
+            lastValue = number
+            changed?(number)
+        }
+        return true
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
