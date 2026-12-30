@@ -4,9 +4,9 @@
 #include <stdint.h>
 #define MAX_SESSIONS 96
 #define ID_LEN 80
-enum State { IDLE, UNREAD, RUNNING, DONE, ERROR_UNREAD, ERROR_NEW, WAITING, PINNED, STATE_COUNT };
+enum State { IDLE, UNREAD, EXTENDED, RUNNING, DONE, ERROR_UNREAD, ERROR_NEW, WAITING, PINNED, STATE_COUNT };
 enum Priority { NORMAL, ARMED, HELD };
-typedef struct { int hue, sat, brightness, speed, seconds, dim; } Light;
+typedef struct { int hue, sat, brightness, speed, seconds, dim, idle_seconds; } Light;
 typedef struct {
     char id[ID_LEN+1], turn[ID_LEN+1];
     enum State state;

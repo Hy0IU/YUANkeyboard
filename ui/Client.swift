@@ -8,6 +8,12 @@ struct Light: Equatable, Codable {
     var speed: Int
     var seconds: Int
     var dim: Int
+    var idleSeconds: Int? = nil
+
+    var idleExtension: Int {
+        get { idleSeconds ?? 30 }
+        set { idleSeconds = newValue }
+    }
 
     var fields: String {
         [hue, sat, brightness, speed, seconds, dim].map(String.init).joined(separator: " ")
@@ -40,7 +46,7 @@ struct Snapshot: Codable, Equatable {
     static let defaults: [String: Light] = [
         "running": Light(hue: 148, sat: 153, brightness: 153, speed: 125, seconds: 3, dim: 48),
         "waiting": Light(hue: 30, sat: 240, brightness: 204, speed: 160, seconds: 3, dim: 48),
-        "done": Light(hue: 85, sat: 220, brightness: 153, speed: 80, seconds: 5, dim: 51),
+        "done": Light(hue: 85, sat: 220, brightness: 153, speed: 80, seconds: 5, dim: 51, idleSeconds: 30),
         "error": Light(hue: 0, sat: 240, brightness: 180, speed: 95, seconds: 10, dim: 60)
     ]
     private static let queue = DispatchQueue(label: "app.yuankeyboard.local")
@@ -106,8 +112,8 @@ struct Snapshot: Codable, Equatable {
     }
     static func save(_ lights: [String:Light], _ reply: @escaping (Bool) -> Void) {
         let data = ["running","waiting","done","error"].compactMap { lights[$0]?.fields }
-        guard data.count == 4 else { reply(false); return }
-        command("save " + data.joined(separator: " "), reply)
+        guard data.count == 4, let done = lights["done"] else { reply(false); return }
+        command("save " + data.joined(separator: " ") + " \(done.idleExtension)", reply)
     }
     private static var requestedPreview = false
     static func preview(_ key: String, _ light: Light, _ reply: @escaping (Bool) -> Void) {

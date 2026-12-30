@@ -100,5 +100,45 @@ int main(void) {
     assert(model_priority(&m,"a",NORMAL,ARMED));
     model_event(&m,"a","cancel",NULL,86400005);
     assert(!m.count && model_active(&m)==IDLE);
+    // Only the final unread completion continues, at identical brightness.
+    model_init(&m);
+    assert(m.lights[2].idle_seconds==30);
+    model_event(&m,"a","done","aa",0);
+    model_event(&m,"b","done","bb",1000);
+    assert(model_tick(&m,5000)==6000 && model_active(&m)==DONE);
+    Output base=model_output(&m,5999);
+    assert(model_tick(&m,6000)==36000 && model_active(&m)==EXTENDED);
+    Output extra=model_output(&m,6000);
+    assert(extra.solid && extra.hue==base.hue && extra.sat==base.sat &&
+           extra.brightness==base.brightness && extra.speed==base.speed);
+    assert(model_ack(&m,"a") && model_active(&m)==EXTENDED);
+    assert(model_tick(&m,35999)==36000 && model_active(&m)==EXTENDED);
+    assert(model_tick(&m,36000)==INT64_MAX && model_active(&m)==IDLE);
+    assert(m.count==1 && m.sessions[0].state==UNREAD);
+    model_event(&m,"b","done","b2",40000);
+    assert(model_tick(&m,45000)==75000);
+    model_event(&m,"c","running",NULL,45001);
+    assert(model_active(&m)==RUNNING && model_tick(&m,45002)==INT64_MAX);
+    model_event(&m,"c","cancel",NULL,45003);
+    assert(model_active(&m)==IDLE && model_tick(&m,45004)==INT64_MAX);
+    model_event(&m,"b","done","b3",50000);
+    assert(model_tick(&m,55000)==85000);
+    model_event(&m,"b","waiting",NULL,55001);
+    assert(model_active(&m)==WAITING);
+    model_event(&m,"b","cancel",NULL,55002);
+    assert(model_active(&m)==IDLE);
+    model_event(&m,"b","done","b4",60000);
+    assert(model_tick(&m,65000)==95000);
+    model_event(&m,"d","error",NULL,65001);
+    assert(model_active(&m)==ERROR_NEW);
+    model_ack(&m,"d");
+    assert(model_active(&m)==IDLE);
+    m.lights[2].idle_seconds=0;
+    model_event(&m,"c","done","c1",70000);
+    assert(model_tick(&m,75000)==INT64_MAX && model_active(&m)==IDLE);
+    m.lights[2].idle_seconds=300;
+    assert(model_tick(&m,76000)==INT64_MAX && model_active(&m)==IDLE);
+    model_event(&m,"c","done","c2",80000);
+    assert(model_tick(&m,385001)==INT64_MAX && model_active(&m)==IDLE);
     puts("state transitions, priorities, deadlines, preview and input validation passed");
 }

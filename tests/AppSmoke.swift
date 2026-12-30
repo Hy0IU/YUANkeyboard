@@ -18,6 +18,7 @@ import Foundation
         guard let initial=await status(), initial.lights==Client.defaults else {fatalError("unexpected defaults")}
         var lights=initial.lights
         lights["done"]?.seconds=4
+        lights["done"]?.idleExtension=120
         let saved:Bool = await withCheckedContinuation { continuation in
             Client.save(lights) { continuation.resume(returning:$0) }
         }

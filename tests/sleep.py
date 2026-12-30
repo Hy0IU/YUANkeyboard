@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         expect('running')
         cfg=status()['lights']
         cfg['done']['seconds']=cfg['error']['seconds']=1
-        ctl('save',' '.join(str(v) for l in cfg.values() for v in l.values()))
+        ctl('save',' '.join(str(v) for l in cfg.values() for k,v in l.items() if k!='idleSeconds')+' 2')
         ctl('preview running 55 66 77 88 1 99')
         ctl('mock-sleep')
         ctl('mock-sleep')
@@ -104,7 +104,11 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         for _ in range(60):
             if status()['source']: break
             time.sleep(.05)
-        assert status()['active'] in ['done','idle'] and status()['source']
+        assert status()['active'] in ['done','extended'] and status()['source']
+        ctl('mock-sleep')
+        time.sleep(2.2)
+        ctl('mock-wake')
+        expect('idle')
         ctl('mock-sleep')
     finally:
         ctl('stop')

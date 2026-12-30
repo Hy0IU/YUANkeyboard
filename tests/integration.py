@@ -67,11 +67,12 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         append(file,event('task_complete','turnA'))
         expect('done')
         if hardware: assert '85 220' in sample()
-        expect('idle',7,sessions=[{'id':'primary','state':'unread'}])
-        if hardware: assert sample()==original
+        expect('extended',7,sessions=[{'id':'primary','state':'extended'}])
+        if hardware: assert '85 220' in sample()
         db.execute("UPDATE thread_read_receipts SET first_unread_turn=NULL")
         db.commit()
         expect('idle',sessions=[])
+        if hardware: assert sample()==original
         append(file,event('task_started','turnB'),event('task_complete','turnB',error={'type':'test'}))
         expect('error')
         if hardware:

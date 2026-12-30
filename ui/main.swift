@@ -46,6 +46,7 @@ private struct LightState {
         case "waiting": LightState(name: "等待交互", symbol: "hourglass", tone: .systemOrange)
         case "pinned": LightState(name: "重要会话已完成", symbol: "pin.fill", tone: .systemGreen)
         case "done": LightState(name: "执行完成", symbol: "checkmark.circle", tone: .systemGreen)
+        case "extended": LightState(name: "完成待查看 · 延长常亮", symbol: "checkmark.circle", tone: .systemGreen)
         case "unread": LightState(name: "完成待查看", symbol: "checkmark.circle", tone: .systemGreen)
         case "error": LightState(name: "执行异常", symbol: "exclamationmark.circle", tone: .systemRed)
         case "errorUnread": LightState(name: "异常待查看", symbol: "exclamationmark.circle", tone: .systemRed)
@@ -388,7 +389,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let lightName = isPreviewing ? "正在预览" : online ? active.name : snapshot?.paused == true ? "联动已暂停" : deviceName
         let lightDetail = online ? "当前灯光" : "键盘状态"
         let activeKey = snapshot?.active ?? "idle"
-        let settingsKey = activeKey == "errorUnread" ? "error" : activeKey
+        let settingsKey = activeKey == "errorUnread" ? "error" : activeKey == "extended" ? "done" : activeKey
         let tone: NSColor
         if online && activeKey == "pinned" { tone = .systemGreen }
         else if online, let l = savedLights[settingsKey] {
@@ -509,11 +510,15 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let lastControl = completed
             ? slider("常亮时长", field: \.seconds, key: selectedKey, light: light)
             : slider("呼吸速度", field: \.speed, key: selectedKey, light: light)
-        let controls = stack(.vertical, 13, [colorRow, brightness, lastControl])
-        for control in [colorRow, brightness, lastControl] { fullWidth(control, in: controls) }
+        var rows = [colorRow, brightness, lastControl]
+        if completed {
+            rows.append(slider("空闲延长", field: \.idleExtension, key: selectedKey, light: light))
+        }
+        let controls = stack(.vertical, 13, rows)
+        for control in rows { fullWidth(control, in: controls) }
         var views: [NSView] = [heading, choices, card(controls)]
         if completed {
-            views.append(label("常亮结束后，显示其他任务的灯效或恢复原有灯光。未读提醒保留在「会话」中。",
+            views.append(label("无其他任务且会话未读时延长常亮。查看会话或出现新任务时结束延长。设为 0 秒可关闭。",
                                size: 12, color: .secondaryLabelColor))
         } else if error {
             let hold = slider("常亮时长", field: \.seconds, key: selectedKey, light: light)
@@ -556,20 +561,21 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func slider(_ title: String, field: WritableKeyPath<Light, Int>, key: String,
                         light: Light) -> NSView {
-        let seconds = field == \Light.seconds
-        let rawRange = seconds ? 1...60 : 0...255
+        let idle = field == \Light.idleExtension
+        let seconds = field == \Light.seconds || idle
+        let rawRange = idle ? 0...300 : seconds ? 1...60 : 0...255
         func units(_ raw: Int) -> Int { seconds ? raw : (raw * 100 + 127) / 255 }
         let name = label(title, weight: .medium)
         name.widthAnchor.constraint(equalToConstant: 76).isActive = true
         let unit = label(seconds ? "秒" : "%", size: 12, color: .secondaryLabelColor)
         unit.widthAnchor.constraint(equalToConstant: 16).isActive = true
         let raw = light[keyPath: field]
-        let value = NumberField(value: units(raw), range: seconds ? 1...60 : 0...100, name: title)
+        let value = NumberField(value: units(raw), range: seconds ? rawRange : 0...100, name: title)
         let apply: (Int) -> Void = { [weak self] number in
             guard let self, self.draftLights[key]?[keyPath: field] != number else { return }
             self.draftLights[key]?[keyPath: field] = number
             self.updateLightButtons()
-            self.schedulePreview()
+            if !idle { self.schedulePreview() }
         }
         let slider = ValueSlider(value: raw, range: rawRange, name: title) { [weak value] number in
             value?.display(units(number))
@@ -678,7 +684,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func isReminder(_ state: String) -> Bool {
-        ["done", "unread", "error", "errorUnread"].contains(state)
+        ["done", "extended", "unread", "error", "errorUnread"].contains(state)
     }
 
     private func sessions() -> NSView {

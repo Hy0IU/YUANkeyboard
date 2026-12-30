@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fts.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -776,7 +777,7 @@ static unsigned elapsed_ms(uint64_t stamp)
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
     int64_t ms = (now.tv_sec - timegm(&t)) * 1000 + now.tv_nsec / 1000000 - (int64_t)(stamp % 1000);
-    return ms < 0 ? 0 : ms > 60000 ? 60000 : (unsigned)ms;
+    return ms < 0 ? 0 : ms > UINT_MAX ? UINT_MAX : (unsigned)ms;
 }
 
 static void flush(void *unused)

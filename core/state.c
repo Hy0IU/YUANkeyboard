@@ -2,12 +2,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-const char *const states[]={"idle","unread","running","done","errorUnread","error","waiting","pinned"};
+const char *const states[]={"idle","unread","extended","running","done","errorUnread","error","waiting","pinned"};
+enum { DEFAULT_IDLE_SECONDS=30, MAX_IDLE_SECONDS=300 };
 const enum State keys[]={RUNNING,WAITING,DONE,ERROR_NEW};
 
 void model_init(Model *m) {
-    *m=(Model){.lights={{148,153,153,125,3,48},{30,240,204,160,3,48},
-                         {85,220,153,80,5,51},{0,240,180,95,10,60}}};
+    *m=(Model){.lights={{148,153,153,125,3,48,0},{30,240,204,160,3,48,0},
+                         {85,220,153,80,5,51,DEFAULT_IDLE_SECONDS},{0,240,180,95,10,60,0}}};
 }
 
 bool valid_id(const char *id) {
@@ -17,7 +18,7 @@ bool valid_id(const char *id) {
 }
 
 static bool terminal(enum State s) {
-    return s==DONE || s==UNREAD || s==ERROR_NEW || s==ERROR_UNREAD;
+    return s==DONE || s==EXTENDED || s==UNREAD || s==ERROR_NEW || s==ERROR_UNREAD;
 }
 static void drop(Model *m,size_t i) {
     m->count--;
@@ -75,6 +76,11 @@ bool model_event(Model *m,const char *id,const char *name,const char *turn,int64
             i=oldest;
         } else m->count++;
     }
+    // An interrupted extension stays in the list but never reclaims the LEDs.
+    if (next!=IDLE) {
+        for (size_t j=0;j<m->count;j++)
+            if (j!=i && m->sessions[j].state==EXTENDED) m->sessions[j].state=UNREAD;
+    }
     Session *s=m->sessions+i;
     if (priority==ARMED && (next==ERROR_NEW ||
         (turn && s->turn[0] && strcmp(turn,s->turn)))) priority=NORMAL;
@@ -103,7 +109,19 @@ bool parse_lights(const char *p,Light *out,int count) {
             v[j]=(int)x;
             p=end;
         }
-        tmp[i]=(Light){v[0],v[1],v[2],v[3],v[4],v[5]};
+        tmp[i]=(Light){v[0],v[1],v[2],v[3],v[4],v[5],0};
+    }
+    // Older settings have four six-field groups. Preview still uses one group.
+    if (count==4) {
+        tmp[2].idle_seconds=DEFAULT_IDLE_SECONDS;
+        while (*p==' ') p++;
+        if (*p>='0' && *p<='9') {
+            char *end;
+            long value=strtol(p,&end,10);
+            if (value>MAX_IDLE_SECONDS) return false;
+            tmp[2].idle_seconds=(int)value;
+            p=end;
+        }
     }
     if (p[strspn(p," \n")]) return false;
     memcpy(out,tmp,count*sizeof(Light));
@@ -113,14 +131,14 @@ bool parse_lights(const char *p,Light *out,int count) {
 static int index_of(enum State s) {
     if (s==RUNNING) return 0;
     if (s==WAITING) return 1;
-    return (s==DONE || s==UNREAD) ? 2 : 3;
+    return (s==DONE || s==EXTENDED || s==UNREAD) ? 2 : 3;
 }
 enum State model_active(const Model *m) {
     enum State best=IDLE;
     for (size_t i=0;i<m->count;i++) {
         if (m->sessions[i].priority==HELD) return PINNED;
         enum State state=m->sessions[i].state;
-        // Completed, unread tasks stay in the session list only.
+        // An extension ranks below running. Plain unread rows are silent.
         if (state!=UNREAD && state>best) best=state;
     }
     return best;
@@ -147,12 +165,32 @@ bool model_preview(Model *m, enum State key, Light value, bool update, int64_t n
 // Returns the next absolute monotonic deadline. No periodic idle timer.
 int64_t model_tick(Model *m,int64_t now) {
     int64_t wake=INT64_MAX;
+    Session *latest=NULL;
     for (size_t i=0;i<m->count;i++) {
         Session *s=m->sessions+i;
+        if (s->state==EXTENDED) {
+            latest=s;
+            s->state=UNREAD;
+            continue;
+        }
         if (s->state!=DONE && s->state!=ERROR_NEW) continue;
         int64_t end=s->since+1000*m->lights[index_of(s->state)].seconds;
-        if (now>=end) s->state=(s->state==DONE)?UNREAD:ERROR_UNREAD;
-        else wake=earlier(wake,end);
+        if (now<end) {
+            wake=earlier(wake,end);
+            continue;
+        }
+        if (s->state==DONE && (!latest || s->since>=latest->since)) latest=s;
+        s->state=s->state==DONE ? UNREAD : ERROR_UNREAD;
+    }
+    // Only the last completion can continue, and only at the transition
+    // into idle. Never restart a timer when another session goes away.
+    if (latest && model_active(m)==IDLE) {
+        Light done=m->lights[2];
+        int64_t end=latest->since+1000*(done.seconds+done.idle_seconds);
+        if (done.idle_seconds && now<end) {
+            latest->state=EXTENDED;
+            wake=earlier(wake,end);
+        }
     }
     if (m->demo) {
         int64_t end=m->extended;
@@ -173,7 +211,7 @@ Output model_output(const Model *m,int64_t now) {
         return (Output){true,true,85,255,done.brightness ? done.brightness : 153,done.speed};
     }
     Light l=m->demo ? m->preview : m->lights[index_of(s)];
-    bool solid=s==DONE || (s==ERROR_NEW && (!m->demo || now<m->started+1000*l.seconds));
+    bool solid=s==DONE || s==EXTENDED || (s==ERROR_NEW && (!m->demo || now<m->started+1000*l.seconds));
     bool dim=s==ERROR_UNREAD || (s==ERROR_NEW && !solid);
     return (Output){true,solid,l.hue,l.sat,dim?l.dim:l.brightness,l.speed};
 }

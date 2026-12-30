@@ -47,6 +47,7 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
             Client.status { saved in
                 precondition(saved?.lights["running"]?.brightness==138)
                 precondition(saved?.lights["done"]?.seconds==19)
+                precondition(saved?.lights["done"]?.idleExtension==135)
                 precondition(self.saveButton?.isEnabled==false)
                 slider.integerValue=175
                 slider.sendAction(slider.action, to:slider.target)
@@ -78,12 +79,18 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
             self.render()
             self.window.contentView!.layoutSubtreeIfNeeded()
             let fields = descendants(self.body).compactMap { $0 as? NumberField }
-            precondition(fields.count==2)
+            precondition(fields.count==3)
             type(fields[1],"19")
             precondition(self.draftLights["done"]!.seconds==19)
             type(fields[1],"61")
             self.window.makeFirstResponder(nil)
             precondition(fields[1].stringValue=="19")
+            type(fields[2],"0")
+            precondition(self.draftLights["done"]!.idleExtension==0)
+            type(fields[2],"135")
+            type(fields[2],"301")
+            self.window.makeFirstResponder(nil)
+            precondition(fields[2].stringValue=="135" && self.draftLights["done"]!.idleExtension==135)
             self.lightKey = "error"
             self.render()
             precondition(descendants(self.body).compactMap { $0 as? NumberField }.count==4)

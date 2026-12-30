@@ -149,6 +149,9 @@ static bool subscribe(int fd,int16_t filter,uint32_t flags) {
     EV_SET(&change,fd,filter,EV_ADD|EV_CLEAR,flags,0,NULL);
     return kevent(queue,&change,1,NULL,0,NULL)==0;
 }
+static bool needs_receipt(const Session *s) {
+    return s->turn[0] && (s->state==UNREAD || s->state==EXTENDED || s->state==ERROR_UNREAD);
+}
 // Only inspect receipts for known completed turns. Never infer a read from focus.
 static void check_receipts(void) {
     sqlite3 *connection=NULL;
@@ -160,7 +163,7 @@ static void check_receipts(void) {
         -1,&statement,NULL)!=SQLITE_OK) goto out;
     for (size_t i=model.count;i--;) {
         Session s=model.sessions[i];
-        if (!s.turn[0] || (s.state!=UNREAD && s.state!=ERROR_UNREAD)) continue;
+        if (!needs_receipt(&s)) continue;
         sqlite3_bind_text(statement,1,s.id,-1,SQLITE_TRANSIENT);
         sqlite3_bind_text(statement,2,s.turn,-1,SQLITE_TRANSIENT);
         int r=sqlite3_step(statement);
@@ -176,7 +179,7 @@ static void receipts(int64_t now) {
     bool pending=false;
     for (size_t i=0;i<model.count;i++) {
         const Session *s=&model.sessions[i];
-        if (s->turn[0] && (s->state==UNREAD || s->state==ERROR_UNREAD)) pending=true;
+        if (needs_receipt(s)) pending=true;
     }
     for (int i=0;i<2;i++) {
         if (!pending && watch[i]>=0) {close(watch[i]);watch[i]=-1;}
@@ -264,8 +267,10 @@ static void status(FILE *f) {
         truth(source_ok),truth(model.demo!=IDLE));
     for (int i=0;i<4;i++) {
         Light l=model.lights[i];
-        fprintf(f,"%s\"%s\":{\"hue\":%d,\"sat\":%d,\"brightness\":%d,\"speed\":%d,\"seconds\":%d,\"dim\":%d}",
+        fprintf(f,"%s\"%s\":{\"hue\":%d,\"sat\":%d,\"brightness\":%d,\"speed\":%d,\"seconds\":%d,\"dim\":%d",
             i?",":"",states[keys[i]],l.hue,l.sat,l.brightness,l.speed,l.seconds,l.dim);
+        if (keys[i]==DONE) fprintf(f,",\"idleSeconds\":%d",l.idle_seconds);
+        fputc('}',f);
     }
     fprintf(f,"},\"sleeping\":%s,\"powerMonitoring\":%s,",truth(sleeping),truth(power_monitor));
     fprintf(f,"\"deviceIssue\":\"%s\",",simulated?"":device_issue());

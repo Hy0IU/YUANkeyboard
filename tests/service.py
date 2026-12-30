@@ -51,23 +51,38 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         config=status()['lights']
         assert config['done']['seconds']==5
         config['done']['seconds']=1
-        send('save '+' '.join(str(i) for l in config.values() for i in l.values()))
+        assert config['done']['idleSeconds']==30
+        # Old settings contain only four groups of six numbers.
+        legacy=' '.join(str(i) for l in config.values() for k,i in l.items() if k!='idleSeconds')
+        send('save '+legacy)
+        stop()
+        start()
+        assert status()['lights']==config
+        for invalid in ['301', '-1', '45 9', '10s']:
+            send('save '+legacy+' '+invalid,False)
+        config['done']['idleSeconds']=7
+        send('save '+legacy+' 7')
         send('event s done turn')
         assert status()['active']=='done'
         time.sleep(1.15)
         after=status()
-        assert after['active']=='idle' and after['sessions']==[{'id':'s','state':'unread'}]
+        assert after['active']=='extended' and after['sessions']==[{'id':'s','state':'extended'}]
         db.execute("UPDATE thread_read_receipts SET first_unread_turn=NULL,last_published_turn='wrong'")
         db.commit()
         time.sleep(.5)
         after=status()
-        assert after['active']=='idle' and after['sessions']==[{'id':'s','state':'unread'}]
+        assert after['active']=='extended' and after['sessions']==[{'id':'s','state':'extended'}]
         db.execute("UPDATE thread_read_receipts SET last_published_turn='turn'")
         db.commit()
         for _ in range(30):
             if not status()['sessions']: break
             time.sleep(.05)
         assert not status()['sessions']
+        # A receipt already present at the base deadline prevents extension.
+        send('event s done turn')
+        assert status()['active']=='done'
+        time.sleep(1.15)
+        assert status()['active']=='idle' and not status()['sessions']
         for s in ['bogus','ack','resume x','save bad','event x garbage','preview running 1 2 300 4 5 6','event s running\nstop']:
             send(s,False)
         stop()
