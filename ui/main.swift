@@ -250,7 +250,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         case "disconnected": "等待连接 EM60"
         case "disabled": "键盘灯光已关闭"
         case "multiple": "检测到多个兼容设备"
-        case "error": "无法访问 EM60"
+        case "error": "正在重新连接 EM60"
         default: "等待后台启动"
         }
     }
@@ -396,7 +396,18 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         case "ready": deviceDetail = "Solodros EC BM60 · USB 5594:0005"
         case "disabled": deviceDetail = "打开键盘的 RGB 总开关后即可联动"
         case "multiple": deviceDetail = "仅连接一把兼容键盘后即可联动"
-        case "error": deviceDetail = "检查 USB 连接及其他 VIA 工具的占用"
+        case "error":
+            let reason = switch snapshot?.deviceIssue {
+            case "discovery": "USB 设备查询失败"
+            case "open": "无法打开键盘灯光接口"
+            case "protocol": "键盘的 VIA 协议与预期不符"
+            case "communication": "未收到有效的灯光指令回复"
+            case "verification": "灯效写入后读回的值不符"
+            case "snapshot": "无法保存原始灯效"
+            case "restore": "无法恢复原始灯效"
+            default: "键盘通信暂时中断"
+            }
+            deviceDetail = reason + "，后台会自动重试"
         default: deviceDetail = "连接 USB 后由后台自动识别"
         }
         let eventDetail: String

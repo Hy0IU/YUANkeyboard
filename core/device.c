@@ -35,6 +35,18 @@ typedef struct {
 } Recovery;
 
 static const char *status = "disconnected";
+static const char *issue = "";
+
+static bool failed(const char *reason) {
+    status = "error";
+    issue = reason;
+    return false;
+}
+
+const char *device_issue(void) {
+    return !strcmp(status, "error") ? issue : "";
+}
+
 static IOHIDDeviceRef keyboard;
 static uint64_t registry_id;
 static char serial[64];
@@ -190,9 +202,10 @@ static bool same_color_effect(RGB a, RGB b) {
 
 static bool probe(void) {
     uint8_t version[report_size] = {1}, master[report_size] = {via_get, 5, 1, 0};
-    status = "error";
-    if (!exchange(version, 1) || reply[1] != 0 || reply[2] != 12 ||
-        !exchange(master, 4) || reply[4] > 1) return false;
+    if (!exchange(version, 1)) return failed("communication");
+    if (reply[1] != 0 || reply[2] != 12) return failed("protocol");
+    if (!exchange(master, 4)) return failed("communication");
+    if (reply[4] > 1) return failed("protocol");
     status = reply[4] ? "ready" : "disabled";
     return true;
 }
@@ -299,18 +312,19 @@ bool device_start(int notify_fd) {
 
 fail:
     device_stop();
-    status = "error";
-    return false;
+    return failed("startup");
 }
 
 bool device_refresh(void) {
     if (!notification_port) return false;
+    // A stale HID handle can survive sleep with an unchanged registry ID.
+    // Keep the original scene snapshot until its device identity is checked.
+    if (!strcmp(status, "error")) close_keyboard();
     CFMutableDictionaryRef match = match_keyboard();
     io_iterator_t iterator = 0;
     if (!match || IOServiceGetMatchingServices(kIOMainPortDefault, match, &iterator) != KERN_SUCCESS) {
         close_keyboard();
-        status = "error";
-        return false;
+        return failed("discovery");
     }
     io_service_t service = IOIteratorNext(iterator);
     bool multiple = drain_iterator(iterator);
@@ -334,8 +348,7 @@ bool device_refresh(void) {
         if (!keyboard || IOHIDDeviceOpen(keyboard, kIOHIDOptionsTypeNone) != kIOReturnSuccess) {
             if (keyboard) CFRelease(keyboard);
             keyboard = NULL;
-            status = "error";
-            return false;
+            return failed("open");
         }
         registry_id = id;
         CFTypeRef usb_serial = IOHIDDeviceGetProperty(keyboard, CFSTR(kIOHIDSerialNumberKey));
@@ -349,8 +362,7 @@ bool device_refresh(void) {
         return false;
     }
     if (have_recovery && (!recovery_matches() ? !clear_recovery() : !device_restore())) {
-        status = "error";
-        return false;
+        return failed("restore");
     }
     return strcmp(status, "ready") == 0;
 }
@@ -372,23 +384,22 @@ bool device_apply(uint8_t hue, uint8_t sat, uint8_t brightness, uint8_t speed, b
         recovery.registry_id = registry_id;
         memcpy(recovery.boot_uuid, boot_uuid, sizeof(boot_uuid));
         memcpy(recovery.serial, serial, sizeof(serial));
-        if (!read_rgb(&recovery.original) || recovery.original.effect > 29 || !store_recovery()) {
-            status = "error";
-            return false;
-        }
+        if (!read_rgb(&recovery.original)) return failed("communication");
+        if (recovery.original.effect > 29) return failed("protocol");
+        if (!store_recovery()) return failed("snapshot");
         have_recovery = true;
     }
     RGB actual;
-    if (write_rgb(value) && read_rgb(&actual) && same_color_effect(value, actual) &&
+    bool exchanged = write_rgb(value) && read_rgb(&actual);
+    if (exchanged && same_color_effect(value, actual) &&
         actual.brightness <= value.brightness && value.brightness - actual.brightness <= 2) {
         current_scene = value;
         verified_scene = true;
         status = "ready";
         return true;
     }
-    device_restore();
-    status = "error";
-    return false;
+    if (!device_restore()) return false;
+    return failed(exchanged ? "verification" : "communication");
 }
 
 bool device_restore(void) {
@@ -396,8 +407,7 @@ bool device_restore(void) {
     if (!keyboard || !recovery_matches()) return false;
     verified_scene = false;
     if (!restore_rgb() || !clear_recovery()) {
-        status = "error";
-        return false;
+        return failed("restore");
     }
     return true;
 }

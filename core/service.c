@@ -29,7 +29,8 @@ static struct sockaddr_un addr={.sun_family=AF_UNIX};
 static int events[2], queue, listener, watch[2]={-1,-1};
 static Output last;
 static bool reset_output;
-static int64_t read_at=INT64_MAX;
+static int64_t read_at=INT64_MAX, reconnect_at=INT64_MAX;
+static int reconnect_delay=1000;
 static const char *truth(bool b) {return b ? "true":"false";}
 static int64_t millis(void) {
     struct timespec ts;
@@ -193,16 +194,45 @@ static void receipts(int64_t now) {
     }
 }
 static const char *device(void) {return simulated?"ready":device_status();}
+static void refresh_device(void) {
+    reconnect_at=INT64_MAX;
+    reset_output=true;
+    device_refresh();
+}
+
+static void schedule_reconnect(void) {
+    // Back off only after an actual device error. Disconnected devices use
+    // hotplug events, and healthy devices have no polling timer.
+    reconnect_at=millis()+reconnect_delay;
+    reconnect_delay=reconnect_delay<15000 ? 2*reconnect_delay : 30000;
+    reset_output=true;
+}
+
 static bool render(int64_t now) {
+    if (reconnect_at!=INT64_MAX) return false;
+    if (!strcmp(device(),"error")) {
+        schedule_reconnect();
+        return false;
+    }
     Output o=model_output(&model,now);
     if (!reset_output && o.active==last.active && o.solid==last.solid && o.hue==last.hue &&
         o.sat==last.sat && o.brightness==last.brightness && o.speed==last.speed) return true;
+
+    bool ok=simulated || (o.active ? device_apply(o.hue,o.sat,o.brightness,o.speed,o.solid)
+                                   : device_restore());
+    if (!ok && !strcmp(device(),"error")) {
+        schedule_reconnect();
+        return false;
+    }
+    // No retry timer for disabled lighting or a missing/ambiguous keyboard.
+    // A hotplug or a new output invalidates this suppression.
     reset_output=false;
+    reconnect_delay=1000;
     last=o;
-    if (simulated) return true;
-    return o.active ? device_apply(o.hue,o.sat,o.brightness,o.speed,o.solid) : device_restore();
+    return ok;
 }
 static int64_t advance(void) {
+    if (millis()>=reconnect_at) refresh_device();
     int64_t now=millis();
     for (size_t i=0;i<model.count;i++) {
         const Session *s=model.sessions+i;
@@ -214,6 +244,7 @@ static int64_t advance(void) {
     receipts(now);
     if (!simulated) sidebar_watch(model_active(&model)==PINNED,db,events[1]);
     render(now);
+    if (reconnect_at<deadline) deadline=reconnect_at;
     return deadline<read_at?deadline:read_at;
 }
 static void status(FILE *f) {
@@ -225,6 +256,7 @@ static void status(FILE *f) {
         fprintf(f,"%s\"%s\":{\"hue\":%d,\"sat\":%d,\"brightness\":%d,\"speed\":%d,\"seconds\":%d,\"dim\":%d}",
             i?",":"",states[keys[i]],l.hue,l.sat,l.brightness,l.speed,l.seconds,l.dim);
     }
+    fprintf(f,"},\"deviceIssue\":\"%s\",",simulated?"":device_issue());
     const char *sidebar=sidebar_status();
     if (!simulated && model_active(&model)!=PINNED) {
         for (size_t i=0;i<model.count;i++) {
@@ -233,7 +265,7 @@ static void status(FILE *f) {
             break;
         }
     }
-    fprintf(f,"},\"sidebar\":\"%s\",\"sessions\":[",sidebar);
+    fprintf(f,"\"sidebar\":\"%s\",\"sessions\":[",sidebar);
     for (size_t i=0;i<model.count;i++) {
         Session *s=model.sessions+i;
         fprintf(f,"%s{\"id\":\"%s\",\"state\":\"%s\"",i?",":"",s->id,states[s->state]);
@@ -283,6 +315,7 @@ static bool command(char *line) {
     else if (!strcmp(op,"stop")) stopping=true;
     else if (!strcmp(op,"pause") || !strcmp(op,"resume")) {
         model.paused=!strcmp(op,"pause");
+        if (!model.paused && reconnect_at!=INT64_MAX) reconnect_at=0;
         model.demo=IDLE;
         reset_output=true;
     } else return false;
@@ -333,7 +366,10 @@ static void incoming(void) {
                 continue;
             }
             partial[used]=0;used=0;
-            if (!strcmp(partial,"device") && !simulated) {device_refresh();reset_output=true;}
+            if (!strcmp(partial,"device") && !simulated) {
+                reconnect_delay=1000;
+                refresh_device();
+            }
             else if (!strncmp(partial,"event ",6)) command(partial);
             else if (!strncmp(partial,"clicked ",8)) priority_change(partial+8,HELD,NORMAL);
         }
@@ -366,7 +402,7 @@ static int serve(void) {
     if (!simulated) {
         device_set_recovery_dir(base);
         if (!device_start(events[1])) return 1;
-        device_refresh();
+        refresh_device();
     }
     // Login may precede the Codex directory or the FSEvents service. Only
     // schedule retries while disconnected. A healthy watcher stays event-driven.

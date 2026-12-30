@@ -33,6 +33,8 @@ app: build/yk-core build/YUANkeyboard build/AppIcon.icns
 test: build/yk-core
 	clang $(CFLAGS) tests/states.c core/state.c -o build/test-states
 	build/test-states
+	clang $(CFLAGS) tests/device-retry.c core/state.c core/sidebar.c core/codex.c $(FRAMEWORKS) -o build/test-device-retry
+	build/test-device-retry
 	python3 tests/service.py build/yk-core
 	python3 tests/codex.py
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/integration.py build/yk-core

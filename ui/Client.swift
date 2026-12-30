@@ -30,6 +30,7 @@ struct Snapshot: Codable, Equatable {
     var sessions: [Session]
     var preview: Bool
     var sidebar: String? = nil
+    var deviceIssue: String? = nil
 }
 
 // The helper handles the private socket and duplicate-process protection.
