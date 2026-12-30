@@ -30,11 +30,16 @@ app: build/yk-core build/YUANkeyboard build/AppIcon.icns
 	codesign --force --sign - $(APP)
 	codesign --verify --deep --strict $(APP)
 
-test: build/yk-core
+build/test-power: tests/power.c core/*.c core/*.h | build
+	clang $(CFLAGS) tests/power.c core/state.c core/device.c core/sidebar.c core/codex.c $(FRAMEWORKS) -o $@
+
+test: build/yk-core build/test-power
 	clang $(CFLAGS) tests/states.c core/state.c -o build/test-states
 	build/test-states
-	clang $(CFLAGS) tests/device-retry.c core/state.c core/sidebar.c core/codex.c $(FRAMEWORKS) -o build/test-device-retry
+	clang $(CFLAGS) tests/device-retry.c core/power.c core/state.c core/sidebar.c core/codex.c $(FRAMEWORKS) -o build/test-device-retry
 	build/test-device-retry
+	build/test-power
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/sleep.py build/yk-core
 	python3 tests/service.py build/yk-core
 	python3 tests/codex.py
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/integration.py build/yk-core

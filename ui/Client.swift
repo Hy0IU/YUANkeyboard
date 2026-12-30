@@ -31,6 +31,7 @@ struct Snapshot: Codable, Equatable {
     var preview: Bool
     var sidebar: String? = nil
     var deviceIssue: String? = nil
+    var powerMonitoring: Bool? = nil
 }
 
 // The helper handles the private socket and duplicate-process protection.

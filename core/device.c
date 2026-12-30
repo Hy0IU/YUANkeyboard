@@ -54,6 +54,7 @@ static char boot_uuid[40];
 static uint8_t input[report_size], reply[report_size], expected[4];
 static size_t expected_size;
 static bool received;
+static uint64_t sleep_deadline;
 static Recovery recovery;
 static bool have_recovery, verified_scene;
 static RGB current_scene;
@@ -149,6 +150,7 @@ static void on_report(void *context, IOReturn result, void *sender, IOHIDReportT
 }
 
 static bool exchange(uint8_t packet[report_size], size_t prefix_size) {
+    if (sleep_deadline && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)>=sleep_deadline) return false;
     CFRunLoopRunInMode(report_mode, 0, false);
     memcpy(expected, packet, prefix_size);
     expected_size = prefix_size;
@@ -156,6 +158,7 @@ static bool exchange(uint8_t packet[report_size], size_t prefix_size) {
     if (IOHIDDeviceSetReport(keyboard, kIOHIDReportTypeOutput, 0, packet, report_size) ==
         kIOReturnSuccess) {
         uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + NSEC_PER_SEC;
+        if (sleep_deadline && deadline>sleep_deadline) deadline=sleep_deadline;
         while (!received) {
             uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
             if (now >= deadline || CFRunLoopRunInMode(report_mode,
@@ -410,6 +413,16 @@ bool device_restore(void) {
         return failed("restore");
     }
     return true;
+}
+
+void device_sleep(void) {
+    // Keep hotplug notifications and the on-disk recovery record if the USB
+    // bus has already powered down. Revalidate the device identity on wake.
+    sleep_deadline=clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)+400*NSEC_PER_MSEC;
+    device_restore();
+    sleep_deadline=0;
+    close_keyboard();
+    status="disconnected";
 }
 
 void device_stop(void) {

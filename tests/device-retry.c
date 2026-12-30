@@ -11,6 +11,8 @@ const char *device_status(void) { return link_status; }
 const char *device_issue(void) { return !strcmp(link_status,"error")?"communication":""; }
 void device_set_recovery_dir(const char *path) { (void)path; }
 bool device_start(int fd) { (void)fd; return true; }
+static int suspends;
+void device_sleep(void) { suspends++; link_status="disconnected"; }
 void device_stop(void) {}
 bool device_refresh(void) {
     scans++;
@@ -75,5 +77,31 @@ int main(void) {
     assert(advance()==INT64_MAX && writes==4);
     refresh_device();
     assert(advance()==INT64_MAX && writes==5);
+    // A USB outage must neither trigger retries in sleep nor suppress blue on wake.
+    setenv("YK_NO_SOURCE","1",1);
+    assert(pipe(events)==0 && fcntl(events[0],F_SETFL,O_NONBLOCK)==0);
+    fail_write=true;
+    reset_output=true;
+    assert(advance()!=INT64_MAX && writes==6);
+    int before_sleep=scans;
+    suspend_service();
+    suspend_service();
+    assert(suspends==1 && advance()==INT64_MAX && scans==before_sleep && writes==6);
+    fail_scan=true;
+    fail_write=false;
+    wake_service();
+    assert(advance()!=INT64_MAX && scans==before_sleep+1 && writes==6);
+    fail_scan=false;
+    reconnect_at=0;
+    assert(advance()==INT64_MAX && writes==7 && hue_written==model.lights[0].hue);
+    suspend_service();
+    wake_service();
+    assert(advance()==INT64_MAX && writes==8);
+    model.paused=true;
+    suspend_service();
+    wake_service();
+    assert(advance()==INT64_MAX && model.paused && writes==8);
+    close(events[0]);
+    close(events[1]);
     puts("HID retry, backoff, latest state, restore and hotplug passed.");
 }

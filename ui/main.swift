@@ -241,11 +241,13 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var serviceName: String {
         if firstStatus && snapshot == nil { return "正在连接…" }
         guard let snapshot else { return "后台已停止" }
+        if snapshot.device == "sleeping" { return "系统休眠中" }
         return snapshot.paused ? "联动已暂停" : "后台运行中"
     }
 
     private var deviceName: String {
         switch snapshot?.device {
+        case "sleeping": "等待系统唤醒"
         case "ready": "EM60 已连接"
         case "disconnected": "等待连接 EM60"
         case "disabled": "键盘灯光已关闭"
@@ -393,6 +395,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         let deviceDetail: String
         switch snapshot?.device {
+        case "sleeping": deviceDetail = "已释放键盘连接，唤醒后自动恢复"
         case "ready": deviceDetail = "Solodros EC BM60 · USB 5594:0005"
         case "disabled": deviceDetail = "打开键盘的 RGB 总开关后即可联动"
         case "multiple": deviceDetail = "仅连接一把兼容键盘后即可联动"
@@ -411,14 +414,18 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         default: deviceDetail = "连接 USB 后由后台自动识别"
         }
         let eventDetail: String
-        if let snapshot {
+        if snapshot?.device == "sleeping" {
+            eventDetail = "唤醒后自动同步会话状态"
+        } else if let snapshot {
             eventDetail = snapshot.source ? "正在监听本机 Codex Desktop 的新事件" : "等待 Codex 会话目录就绪，后台会自动重试"
         } else {
             eventDetail = "启用后从本机 Codex Desktop 读取会话状态和已读标记"
         }
         let device = infoRow(symbol: "keyboard", title: deviceName, detail: deviceDetail)
+        let serviceDetail = snapshot?.powerMonitoring == false
+            ? "系统电源通知未就绪，后台会自动重试" : "关闭设置窗口后，后台继续运行"
         let service = infoRow(symbol: "bolt.horizontal.circle", title: serviceName,
-                              detail: "关闭设置窗口后，后台继续运行", controls: serviceButtons)
+                              detail: serviceDetail, controls: serviceButtons)
         let login = loginRow()
         let source = infoRow(symbol: "terminal", title: "Codex 事件源", detail: eventDetail)
         let content = stack(.vertical, 14, [

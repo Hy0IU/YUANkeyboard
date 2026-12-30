@@ -1,5 +1,6 @@
 #include "state.h"
 #include "device.h"
+#include "power.h"
 #include "codex.h"
 #include "sidebar.h"
 #include <errno.h>
@@ -23,7 +24,10 @@
 #define LEN(a) (sizeof(a)/sizeof(*(a)))
 #define CMD 768
 static Model model;
-static bool simulated, source_ok, stopping;
+static bool simulated, source_ok, source_open, stopping, sleeping, power_monitor;
+static unsigned seen_power;
+static int64_t source_retry=INT64_MAX;
+static int source_delay=1000;
 static char base[PATH_MAX], sessions[PATH_MAX], db[PATH_MAX];
 static struct sockaddr_un addr={.sun_family=AF_UNIX};
 static int events[2], queue, listener, watch[2]={-1,-1};
@@ -193,7 +197,10 @@ static void receipts(int64_t now) {
         check_receipts();
     }
 }
-static const char *device(void) {return simulated?"ready":device_status();}
+static const char *device(void) {
+    if (sleeping) return "sleeping";
+    return simulated?"ready":device_status();
+}
 static void refresh_device(void) {
     reconnect_at=INT64_MAX;
     reset_output=true;
@@ -209,7 +216,10 @@ static void schedule_reconnect(void) {
 }
 
 static bool render(int64_t now) {
-    if (reconnect_at!=INT64_MAX) return false;
+    if (sleeping || reconnect_at!=INT64_MAX) return false;
+    // If the Codex volume is late on wake, avoid flashing a stale running
+    // state before reconciliation. A held completion stays authoritative.
+    if (source_open && !source_ok && model_active(&model)!=PINNED) return false;
     if (!strcmp(device(),"error")) {
         schedule_reconnect();
         return false;
@@ -232,6 +242,7 @@ static bool render(int64_t now) {
     return ok;
 }
 static int64_t advance(void) {
+    if (sleeping) return INT64_MAX;
     if (millis()>=reconnect_at) refresh_device();
     int64_t now=millis();
     for (size_t i=0;i<model.count;i++) {
@@ -256,9 +267,10 @@ static void status(FILE *f) {
         fprintf(f,"%s\"%s\":{\"hue\":%d,\"sat\":%d,\"brightness\":%d,\"speed\":%d,\"seconds\":%d,\"dim\":%d}",
             i?",":"",states[keys[i]],l.hue,l.sat,l.brightness,l.speed,l.seconds,l.dim);
     }
-    fprintf(f,"},\"deviceIssue\":\"%s\",",simulated?"":device_issue());
+    fprintf(f,"},\"sleeping\":%s,\"powerMonitoring\":%s,",truth(sleeping),truth(power_monitor));
+    fprintf(f,"\"deviceIssue\":\"%s\",",simulated?"":device_issue());
     const char *sidebar=sidebar_status();
-    if (!simulated && model_active(&model)!=PINNED) {
+    if (!sleeping && !simulated && model_active(&model)!=PINNED) {
         for (size_t i=0;i<model.count;i++) {
             if (model.sessions[i].priority!=ARMED) continue;
             if (!sidebar_permitted()) sidebar="denied";
@@ -275,16 +287,29 @@ static void status(FILE *f) {
     fputs("]}\n",f);
 }
 
+static void suspend_service(void);
+static void wake_service(void);
+
+static bool receive_event(const char *id,const char *state,const char *turn,int64_t when) {
+    enum Priority before=priority_for(id);
+    if (!model_event(&model,id,state,turn,when)) return false;
+    return priority_for(id)==before || save_priorities();
+}
+
+static void replay(const char *id,const char *state,const char *turn,unsigned age) {
+    receive_event(id,state,turn,millis()-age);
+}
+
 static bool command(char *line) {
+    if (simulated && !strcmp(line,"mock-sleep")) {suspend_service();return true;}
+    if (simulated && !strcmp(line,"mock-wake")) {wake_service();return true;}
+    if (sleeping && strcmp(line,"stop")) return false;
     char *cursor=line,*op=strsep(&cursor," ");
     if (!strcmp(op,"event") && cursor) {
         const char *id=strsep(&cursor," ");
         const char *state=strsep(&cursor," ");
         if (!state) return false;
-        enum Priority before=priority_for(id);
-        if (!model_event(&model,id,state,cursor,millis())) return false;
-        if (priority_for(id)!=before) return save_priorities();
-        return true;
+        return receive_event(id,state,cursor,millis());
     }
     if (!strcmp(op,"arm") && cursor) return priority_change(cursor,NORMAL,ARMED);
     if (!strcmp(op,"disarm") && cursor) return priority_change(cursor,ARMED,NORMAL);
@@ -349,13 +374,13 @@ static void respond(int fd) {
         else {
             bool ok=command(text);
             if (!stopping) advance();
-            else if (!simulated) ok=device_restore();
+            else if (!simulated && !sleeping) ok=device_restore();
             fputs(ok?"OK\n":"ERR\n",f);
         }
     }
     fclose(f);
 }
-static void incoming(void) {
+static void incoming(bool allow_hotplug) {
     static char partial[CMD];static size_t used;
     char data[4096];
     ssize_t n;
@@ -366,7 +391,7 @@ static void incoming(void) {
                 continue;
             }
             partial[used]=0;used=0;
-            if (!strcmp(partial,"device") && !simulated) {
+            if (!strcmp(partial,"device") && !simulated && allow_hotplug && !sleeping) {
                 reconnect_delay=1000;
                 refresh_device();
             }
@@ -375,6 +400,68 @@ static void incoming(void) {
         }
     }
 }
+static void sync_source(void) {
+    if (source_open) {
+        source_ok=codex_resume(replay);
+    } else {
+        source_ok=source_open=codex_start(sessions,events[1],restore_completion);
+        if (source_ok) {
+            incoming(true);
+            // Never carry an unconfirmed, stale arm into a future turn.
+            for (size_t i=model.count;i--;) {
+                const Session *s=model.sessions+i;
+                if (s->priority==ARMED && s->state==IDLE) priority_change(s->id,ARMED,NORMAL);
+            }
+        }
+    }
+    if (source_ok) {
+        source_retry=INT64_MAX;
+        source_delay=1000;
+    } else {
+        source_retry=millis()+source_delay;
+        source_delay=source_delay<30000?source_delay*2:60000;
+    }
+}
+
+static void suspend_service(void) {
+    if (sleeping) return;
+    // Finish processing records already queued before freezing the model.
+    if (source_ok) codex_suspend();
+    incoming(false);
+    sleeping=true;
+    source_ok=false;
+    model.demo=IDLE;
+    reconnect_at=read_at=source_retry=INT64_MAX;
+    for (size_t i=0;i<LEN(watch);i++) {
+        if (watch[i]>=0) close(watch[i]);
+        watch[i]=-1;
+    }
+    if (!simulated) {
+        sidebar_watch(false,db,events[1]);
+        device_sleep();
+    }
+}
+
+static void wake_service(void) {
+    if (!sleeping) return;
+    sleeping=false;
+    reconnect_delay=source_delay=1000;
+    reset_output=true;
+    if (!getenv("YK_NO_SOURCE")) sync_source();
+    read_at=0; // Check receipts before choosing the first visible state.
+    if (!simulated) refresh_device();
+}
+
+static void sync_power(void) {
+    unsigned generation=power_generation();
+    if (generation==seen_power) return;
+    seen_power=generation;
+    // Even if both notifications coalesced, never reuse a pre-sleep handle.
+    suspend_service();
+    if (generation&1) power_prepared(generation);
+    else wake_service();
+}
+
 static int serve(void) {
     umask(077);
     struct stat st;
@@ -399,40 +486,35 @@ static int serve(void) {
     }
     const char *mock=getenv("YK_MOCK");
     simulated=mock && !strcmp(mock,"1");
+    int64_t power_retry=INT64_MAX;
     if (!simulated) {
+        power_monitor=power_start(queue);
+        if (!power_monitor) power_retry=millis()+30000;
         device_set_recovery_dir(base);
         if (!device_start(events[1])) return 1;
         refresh_device();
     }
-    // Login may precede the Codex directory or the FSEvents service. Only
-    // schedule retries while disconnected. A healthy watcher stays event-driven.
-    int64_t retry=getenv("YK_NO_SOURCE")?INT64_MAX:0;
-    int delay=1000;
+    if (!getenv("YK_NO_SOURCE")) source_retry=0;
     while (!stopping) {
-        if (millis()>=retry) {
-            source_ok=codex_start(sessions,events[1],restore_completion);
-            if (!source_ok) {
-                retry=millis()+delay;
-                delay=delay<30000?delay*2:60000;
-            } else {
-                retry=INT64_MAX;
-                incoming(); // Apply startup events before the first status request.
-                // Never carry an unconfirmed, stale arm into a future turn.
-                for (size_t i=model.count;i--;) {
-                    const Session *s=model.sessions+i;
-                    if (s->priority==ARMED && s->state==IDLE) priority_change(s->id,ARMED,NORMAL);
-                }
-            }
+        if (!power_monitor && millis()>=power_retry) {
+            power_monitor=power_start(queue);
+            power_retry=power_monitor?INT64_MAX:millis()+30000;
         }
+        if (power_monitor) sync_power();
+        if (!sleeping && millis()>=source_retry) sync_source();
         int64_t deadline=advance();
-        if (retry<deadline) deadline=retry;
+        if (source_retry<deadline) deadline=source_retry;
+        if (power_retry<deadline) deadline=power_retry;
         int64_t wait=deadline-millis();
         if (wait<0) wait=0;
         struct timespec timeout={wait/1000,wait%1000*1000000};
         struct kevent list[12];
         int n=kevent(queue,NULL,0,list,LEN(list),deadline==INT64_MAX?NULL:&timeout);
         if (n<0 && errno!=EINTR) break;
+        // Handle power before USB, IPC or file notifications in the same batch.
+        if (power_monitor) sync_power();
         for (int i=0;i<n && !stopping;i++) {
+            if (list[i].filter==EVFILT_USER) continue;
             int fd=(int)list[i].ident;
             if (list[i].filter==EVFILT_SIGNAL) {stopping=true;break;}
             if (fd==listener) {
@@ -441,8 +523,8 @@ static int serve(void) {
                     fcntl(client,F_SETFL,0);
                     respond(client);
                 }
-            } else if (fd==events[0]) incoming();
-            else if (list[i].filter==EVFILT_VNODE) {
+            } else if (fd==events[0]) incoming(true);
+            else if (!sleeping && list[i].filter==EVFILT_VNODE) {
                 if (read_at==INT64_MAX) read_at=millis()+300;
                 if (list[i].fflags&(NOTE_DELETE|NOTE_RENAME)) {
                     for (int k=0;k<2;k++) if (watch[k]==fd) {close(fd);watch[k]=-1;}
@@ -453,7 +535,8 @@ static int serve(void) {
     close(listener);
     unlink(addr.sun_path);
     if (!simulated) {sidebar_watch(false,db,events[1]);device_stop();}
-    if (source_ok) codex_stop();
+    if (source_open) codex_stop();
+    if (power_monitor) power_stop();
     return 0;
 }
 

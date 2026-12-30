@@ -65,6 +65,8 @@ struct watcher {
     FSEventStreamRef stream;
     dispatch_queue_t queue;
     dispatch_source_t retry;
+    bool suspended;
+    codex_replay_fn replay;
 };
 
 static struct watcher watch;
@@ -584,7 +586,7 @@ static void flush(void *);
 static void appended(void *context)
 {
     struct write_watch *w = context;
-    if (!w->source) return;
+    if (watch.suspended || !w->source) return;
     update_file(w->path, NULL, false);
     flush(NULL);
 }
@@ -744,21 +746,43 @@ done:
     close(fd);
 }
 
-static void scan(char *path, bool baseline)
+static bool scan(char *path, bool baseline)
 {
     char *paths[] = {path, NULL};
     FTS *tree = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
-    if (!tree) return;
+    if (!tree) return false;
+    bool found = false;
     FTSENT *entry;
     while ((entry = fts_read(tree))) {
+        if (entry->fts_level == 0 && entry->fts_info == FTS_DP) found = true;
         if (entry->fts_info == FTS_F) update_file(entry->fts_path, entry->fts_statp, baseline);
     }
     fts_close(tree);
+    return found;
+}
+
+// A completion written while asleep must not start a fresh full timer on wake.
+// Convert the packed UTC timestamp only for replayed terminal records.
+static unsigned elapsed_ms(uint64_t stamp)
+{
+    if (!stamp) return 0;
+    uint64_t utc = stamp / 1000;
+    struct tm t = {
+        .tm_year = (int)(utc / 10000000000ULL) - 1900,
+        .tm_mon = (int)(utc / 100000000 % 100) - 1,
+        .tm_mday = utc / 1000000 % 100, .tm_hour = utc / 10000 % 100,
+        .tm_min = utc / 100 % 100, .tm_sec = utc % 100
+    };
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    int64_t ms = (now.tv_sec - timegm(&t)) * 1000 + now.tv_nsec / 1000000 - (int64_t)(stamp % 1000);
+    return ms < 0 ? 0 : ms > 60000 ? 60000 : (unsigned)ms;
 }
 
 static void flush(void *unused)
 {
     (void)unused;
+    if (watch.suspended) return;
     static const char *const names[] = {"", "running", "waiting", "done", "error", "cancel"};
     bool retry = false;
     for (struct session *s = watch.sessions; s; s = s->next) {
@@ -770,6 +794,14 @@ static void flush(void *unused)
 
         char buffer[2 * ID_MAX + 24];
         bool has_turn = s->state != CANCEL && s->turn[0];
+        if (watch.replay) {
+            bool timed = s->state == DONE || s->state == ERROR;
+            watch.replay(s->id, names[s->state], has_turn ? s->turn : NULL,
+                         timed ? elapsed_ms(s->timestamp) : 0);
+            s->dirty = false;
+            s->sent = s->state;
+            continue;
+        }
         int len = snprintf(buffer, sizeof buffer, "event %s %s%s%s\n", s->id, names[s->state],
                            has_turn ? " " : "", has_turn ? s->turn : "");
         ssize_t written;
@@ -795,6 +827,7 @@ static void changes(ConstFSEventStreamRef stream, void *unused, size_t count, vo
     (void)stream;
     (void)unused;
     (void)ids;
+    if (watch.suspended) return;
     char **paths = raw_paths;
     const size_t len = strlen(watch.root);
 
@@ -816,6 +849,28 @@ static void changes(ConstFSEventStreamRef stream, void *unused, size_t count, vo
         }
     }
     flush(NULL);
+}
+
+void codex_suspend(void)
+{
+    dispatch_sync(watch.queue, ^{
+        watch.suspended = true;
+        dispatch_source_set_timer(watch.retry, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+    });
+}
+
+bool codex_resume(codex_replay_fn replay)
+{
+    __block bool ready = false;
+    dispatch_sync(watch.queue, ^{
+        watch.suspended = false;
+        watch.replay = replay;
+        ready = scan(watch.root, false);
+        flush(NULL);
+        watch.replay = NULL;
+        watch.suspended = !ready;
+    });
+    return ready;
 }
 
 static void stop_stream(void *unused)
