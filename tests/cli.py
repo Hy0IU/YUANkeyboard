@@ -141,6 +141,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         run("start")
         run("ctl", "ack all")
         run("ctl", "confirm-cli app", ok=False)
+        run("ctl", "confirm-desktop tui", ok=False)
         run("ctl", "mock-click Terminal", ok=False)
         expect("pinned", app="idle", tui="idle")
         append(tui, event("task_started", "next"))

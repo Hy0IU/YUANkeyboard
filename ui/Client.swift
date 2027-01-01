@@ -66,9 +66,10 @@ struct Snapshot: Codable, Equatable {
         p.waitUntilExit()
         return p.terminationStatus == 0 ? data : nil
     }
-    static func status(_ reply: @escaping (Snapshot?) -> Void) {
+    static func status(checkSidebar: Bool = false, _ reply: @escaping (Snapshot?) -> Void) {
         queue.async {
-            let value = invoke("status").flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) }
+            let data = checkSidebar ? invoke("status-sidebar") ?? invoke("status") : invoke("status")
+            let value = data.flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) }
             DispatchQueue.main.async { reply(value) }
         }
     }

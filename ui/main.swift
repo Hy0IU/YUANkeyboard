@@ -235,7 +235,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
     @objc private func refresh() {
         guard !isRefreshing else { return }
         isRefreshing = true
-        Client.status { [weak self] result in
+        Client.status(checkSidebar: page == .sessions) { [weak self] result in
             guard let self else { return }
             let connectionChanged = (self.snapshot == nil) != (result == nil)
             let draftIsClean = self.draftLights == self.savedLights
@@ -700,21 +700,24 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let reminders = all.filter { isReminder($0.state) && $0.priority != "held" }.count
         let detail = held.isEmpty
             ? "开启「完成时常亮」后，本轮成功完成时绿灯将优先显示。"
-            : "桌面端在 Codex 侧边栏点击对应会话，CLI 在下方点击「解除常亮」。"
+            : "点击下方对应会话解除绿灯。桌面端也可在授权后点击 Codex 侧边栏会话。"
         var rows: [NSView] = [section("会话", detail: detail)]
         if all.isEmpty {
             let hint = snapshot == nil ? "启用后台后即可查看会话。" : "收到 Codex 事件后，会话将在这里显示。"
             rows.append(infoRow(symbol: "bubble.left.and.bubble.right", title: "暂无会话", detail: hint))
         }
         if snapshot?.sidebar == "denied" {
-            let settings = Button("打开系统设置") {
+            let settings = Button("请求授权") { [weak self] in
+                self?.run("request-sidebar-access")
+            }
+            let open = Button("系统设置") {
                 NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
             }
-            rows.append(infoRow(symbol: "hand.raised", title: "需要辅助功能权限",
-                                detail: "允许 YUANkeyboard 识别 Codex 侧边栏点击。", controls: [settings]))
+            rows.append(infoRow(symbol: "hand.raised", title: "后台无法识别 Codex 侧边栏点击",
+                                detail: "yk-core 未获得辅助功能权限。在此页解除常亮无需授权。", controls: [settings, open]))
         } else if !held.isEmpty && snapshot?.sidebar == "unavailable" {
             rows.append(infoRow(symbol: "exclamationmark.circle", title: "暂时无法识别会话点击",
-                                detail: "请打开 Codex 并检查辅助功能权限。"))
+                                detail: "可直接点击下方对应会话解除常亮。"))
         }
         for session in held + all.filter({ $0.priority != "held" }) {
             let locked = session.priority == "held"
@@ -744,7 +747,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 confirm.toolTip = "只解除这条 CLI 会话的绿灯提醒"
                 controls.append(confirm)
             } else if locked {
-                controls.append(label("在 Codex 中点击会话", size: 12, color: .secondaryLabelColor))
+                controls.append(label("点击此会话解除常亮", size: 12, color: .linkColor))
             } else if armed || session.state == "running" || session.state == "waiting" {
                 let pin = Button(armed ? "取消常亮" : "完成时常亮") { [weak self] in
                     self?.run((armed ? "disarm " : "arm ") + session.id)
@@ -764,7 +767,20 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
             }
             let row = stack(.horizontal, 10, [image, summary, gap()] + controls)
             row.toolTip = session.id
-            rows.append(card(row, padding: 13))
+            let sessionCard = card(row, padding: 13)
+            if locked && !session.isCLI {
+                // Select the exact held session, even with duplicate titles or no AX access.
+                let select = Button("") { [weak self] in
+                    self?.run("confirm-desktop " + session.id)
+                }
+                select.isBordered = false
+                select.toolTip = "解除此会话的绿灯提醒 · " + session.id
+                select.setAccessibilityLabel("解除常亮 · " + title.stringValue)
+                select.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                select.setContentHuggingPriority(.init(1), for: .vertical)
+                pin(select, in: sessionCard)
+            }
+            rows.append(sessionCard)
         }
         let content = stack(.vertical, 12, rows)
         rows.dropFirst().forEach { fullWidth($0, in: content) }

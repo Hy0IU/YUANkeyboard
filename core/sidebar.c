@@ -18,6 +18,18 @@ bool sidebar_permitted(void) {
     return AXIsProcessTrusted();
 }
 
+// Only on explicit request from Settings. The process that listens for
+// clicks must ask macOS for access, even when started as a login item.
+void sidebar_request_access(void) {
+    const void *keys[]={kAXTrustedCheckOptionPrompt};
+    const void *values[]={kCFBooleanTrue};
+    CFDictionaryRef options=CFDictionaryCreate(NULL,keys,values,1,
+        &kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
+    if (!options) return;
+    AXIsProcessTrustedWithOptions(options);
+    CFRelease(options);
+}
+
 const char *sidebar_status(void) {
     static const char *const names[]={"off","connecting","active","denied","unavailable"};
     return names[atomic_load(&status)];

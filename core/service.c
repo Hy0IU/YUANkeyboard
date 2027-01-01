@@ -278,7 +278,7 @@ static int64_t advance(void) {
     if (reconnect_at<deadline) deadline=reconnect_at;
     return deadline<read_at?deadline:read_at;
 }
-static void status(FILE *f) {
+static void status(FILE *f,bool check_sidebar) {
     fprintf(f,"{\"pid\":%d,\"device\":\"%s\",\"paused\":%s,\"active\":\"%s\",\"source\":%s,"
         "\"preview\":%s,\"lights\":{",getpid(),device(),truth(model.paused),states[model_active(&model)],
         truth(source_ok),truth(model.demo!=IDLE));
@@ -293,7 +293,7 @@ static void status(FILE *f) {
     fprintf(f,"\"deviceIssue\":\"%s\",",simulated?"":device_issue());
     const char *sidebar=sidebar_status();
     if (!sleeping && !simulated && !desktop_priority(HELD) &&
-        desktop_priority(ARMED) && !sidebar_permitted()) sidebar="denied";
+        (check_sidebar || desktop_priority(ARMED)) && !sidebar_permitted()) sidebar="denied";
     fprintf(f,"\"sidebar\":\"%s\",\"sessions\":[",sidebar);
     for (size_t i=0;i<model.count;i++) {
         Session *s=model.sessions+i;
@@ -330,6 +330,11 @@ static bool command(char *line,bool cli) {
         return receive_event(id,state,cursor,millis(),cli);
     }
     if (!strcmp(op,"confirm-cli") && cursor) return release_held(cursor,true);
+    if (!strcmp(op,"confirm-desktop") && cursor) return release_held(cursor,false);
+    if (!strcmp(op,"request-sidebar-access") && !cursor && !simulated) {
+        sidebar_request_access();
+        return true;
+    }
     if (!strcmp(op,"arm") && cursor) return priority_change(cursor,NORMAL,ARMED);
     if (!strcmp(op,"disarm") && cursor) return priority_change(cursor,ARMED,NORMAL);
     if (simulated && !strcmp(op,"mock-click") && cursor) {
@@ -389,7 +394,8 @@ static void respond(int fd) {
         fputs("ERR\n",f);
     } else {
         text[used-1]=0;
-        if (!strcmp(text,"status")) status(f);
+        if (!strcmp(text,"status") || !strcmp(text,"status-sidebar"))
+            status(f,!strcmp(text,"status-sidebar"));
         else {
             bool ok=command(text,false);
             if (!stopping) advance();

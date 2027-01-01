@@ -15,13 +15,13 @@ s=s[:a]+r'''
         firstStatus=false
         window.appearance = NSAppearance(named: .darkAqua)
         loginStatus = .notRegistered
-        for name in ["offline","overview","approval","enabled","lights","done","sessions"] {
+        for name in ["offline","overview","approval","enabled","lights","done","sessions","denied"] {
             if name=="approval" { loginStatus = .requiresApproval }
             if name=="enabled" { loginStatus = .enabled }
             snapshot = name=="offline" ? nil : sample
-            if name=="sessions" {
+            if name=="sessions" || name=="denied" {
                 snapshot?.active = "pinned"
-                snapshot?.sidebar = "active"
+                snapshot?.sidebar = name=="denied" ? "denied" : "active"
                 snapshot?.sessions = [
                     Session(id:"a",state:"idle",priority:"held"),
                     Session(id:"terminal",state:"idle",priority:"held",client:"cli"),
@@ -32,7 +32,7 @@ s=s[:a]+r'''
                           "c":"整理应用设置页的反馈，检查长会话标题和不同窗口尺寸下的显示效果"]
             }
             sidebarStatus.stringValue = serviceName
-            page = name=="sessions" ? .sessions : ["lights","done"].contains(name) ? .lights : .overview
+            page = ["sessions","denied"].contains(name) ? .sessions : ["lights","done"].contains(name) ? .lights : .overview
             lightKey = name=="done" ? "done":"running"
             render()
             let view=window.contentView!

@@ -74,6 +74,22 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
             self.firstStatus = false
             self.savedLights = state.lights
             self.draftLights = state.lights
+            if ProcessInfo.processInfo.environment["ROW_TEST"]=="1" {
+                self.snapshot?.sidebar = "denied"
+                self.page = .sessions
+                self.render()
+                self.window.contentView!.layoutSubtreeIfNeeded()
+                let row = descendants(self.body).compactMap { $0 as? Button }
+                    .first { $0.toolTip?.hasSuffix(" · picked")==true }!
+                precondition(row.bounds.height >= 55 && row.bounds.width > 400)
+                row.performClick(nil)
+                Client.status(checkSidebar: true) { updated in
+                    precondition(updated?.sessions.map(\.id)==["other"])
+                    precondition(updated?.active=="pinned")
+                    exit(0)
+                }
+                return
+            }
             self.page = .lights
             self.lightKey = "done"
             self.render()
@@ -160,6 +176,12 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
             subprocess.run([out/'test'],env=dict(env,ENTER_TEST='1'),check=True,timeout=15)
             assert status()['lights']['running']['brightness']==175
             print('Return in editor, invalid input, slider and page scoping passed.')
+            for sid in ('picked','other'):
+                ctl(f'event {sid} running')
+                ctl(f'arm {sid}')
+                ctl(f'event {sid} done')
+            subprocess.run([out/'test'],env=dict(env,ROW_TEST='1'),check=True,timeout=15)
+            print('Desktop row click with unavailable sidebar released only its own reminder.')
     finally:
         if usb and status()['preview']: ctl('cancelpreview')
         if not usb: ctl('stop')

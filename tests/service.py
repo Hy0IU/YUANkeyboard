@@ -30,6 +30,8 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
     try:
         pid=start()
         assert start()==pid
+        assert json.loads(send('status-sidebar'))['sidebar']=='off'
+        send('request-sidebar-access',False)
         assert status()['active']=='idle'
         send('event s running')
         send('event t waiting')
@@ -133,6 +135,23 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         send("mock-click 重名",False)
         send("mock-click 已改名")
         assert status()["active"]=="idle" and not status()["sessions"]
+        # Explicit desktop selection uses IDs, even with duplicate titles or no AX.
+        for sid in ["u","v"]:
+            send(f"event {sid} running")
+            send(f"arm {sid}")
+            send(f"confirm-desktop {sid}",False)
+            send(f"event {sid} done")
+        send("event u running next")
+        send("confirm-desktop all",False)
+        send("confirm-desktop s",False)
+        send("confirm-desktop u")
+        send("confirm-desktop u",False)
+        assert status()["active"]=="pinned"
+        assert (home/"priority.conf").read_text()=="H v\n"
+        send("confirm-desktop v")
+        assert status()["sessions"]==[{"id":"u","state":"running"}]
+        assert not (home/"priority.conf").read_text()
+        send("event u cancel")
         stop()
         start()
         assert status()["active"]=="idle"
