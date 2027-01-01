@@ -23,6 +23,7 @@
 
 #define LEN(a) (sizeof(a)/sizeof(*(a)))
 #define CMD 768
+enum { OPENCODE_LEASE_MS=30000 };
 static Model model;
 static bool simulated, source_ok, source_open, stopping, sleeping, power_monitor;
 static unsigned seen_power;
@@ -35,6 +36,7 @@ static Output last;
 static bool reset_output;
 static int64_t read_at=INT64_MAX, reconnect_at=INT64_MAX;
 static int reconnect_delay=1000;
+static int64_t opencode_seen;
 static const char *truth(bool b) {return b ? "true":"false";}
 static int64_t millis(void) {
     struct timespec ts;
@@ -82,6 +84,38 @@ static bool save_settings(const char *args) {
     if (close(fd) || !ok || rename(tmp,"lights.conf")) {unlink(tmp); return false;}
     memcpy(model.lights,proposed,sizeof(proposed));
     model.demo=IDLE;
+    return true;
+}
+
+static void load_agent_settings(void) {
+    FILE *f=fopen("agents.conf","r");
+    if (!f) return;
+    unsigned muted;
+    char extra;
+    if (fscanf(f,"%u %c",&muted,&extra)==1 && muted<=(CODEX_SOURCE|OPENCODE_SOURCE))
+        model.muted_sources=muted;
+    fclose(f);
+}
+
+static bool set_agent(const char *args) {
+    unsigned source;
+    if (!strncmp(args,"codex ",6)) {source=CODEX_SOURCE;args+=6;}
+    else if (!strncmp(args,"opencode ",9)) {source=OPENCODE_SOURCE;args+=9;}
+    else return false;
+
+    unsigned muted=model.muted_sources;
+    if (!strcmp(args,"on")) muted &= ~source;
+    else if (!strcmp(args,"off")) muted |= source;
+    else return false;
+    if (muted==model.muted_sources) return true;
+
+    char tmp[]="agents.XXXXXX";
+    int fd=mkstemp(tmp);
+    if (fd<0) return false;
+    bool ok=dprintf(fd,"%u\n",muted)>0 && !fsync(fd);
+    if (close(fd) || !ok || rename(tmp,"agents.conf")) {unlink(tmp);return false;}
+    model.muted_sources=muted;
+    if (model_active(&model)==PINNED) model.demo=IDLE;
     return true;
 }
 
@@ -167,7 +201,8 @@ static bool subscribe(int fd,int16_t filter,uint32_t flags) {
     return kevent(queue,&change,1,NULL,0,NULL)==0;
 }
 static bool needs_receipt(const Session *s) {
-    return s->turn[0] && (s->state==UNREAD || s->state==EXTENDED || s->state==ERROR_UNREAD);
+    return session_source(s->id)==CODEX_SOURCE &&
+        s->turn[0] && (s->state==UNREAD || s->state==EXTENDED || s->state==ERROR_UNREAD);
 }
 // Only inspect receipts for known completed turns. Never infer a read from focus.
 static void check_receipts(void) {
@@ -239,7 +274,8 @@ static bool render(int64_t now) {
     if (sleeping || reconnect_at!=INT64_MAX) return false;
     // If the Codex volume is late on wake, avoid flashing a stale running
     // state before reconciliation. A held completion stays authoritative.
-    if (source_open && !source_ok && model_active(&model)!=PINNED) return false;
+    if (!(model.muted_sources & CODEX_SOURCE) && source_open && !source_ok &&
+        model_active(&model)!=PINNED) return false;
     if (!strcmp(device(),"error")) {
         schedule_reconnect();
         return false;
@@ -265,9 +301,27 @@ static int64_t advance(void) {
     if (sleeping) return INT64_MAX;
     if (millis()>=reconnect_at) refresh_device();
     int64_t now=millis();
+    int64_t opencode_deadline=INT64_MAX;
+    bool expired_arm=false;
+    for (size_t i=model.count;i--;) {
+        const Session *s=model.sessions+i;
+        if (session_source(s->id)!=OPENCODE_SOURCE ||
+            (s->state!=RUNNING && s->state!=WAITING)) continue;
+        int64_t expires=s->since+OPENCODE_LEASE_MS;
+        if (now<expires) {
+            if (expires<opencode_deadline) opencode_deadline=expires;
+            continue;
+        }
+        char id[ID_LEN+1];
+        strcpy(id,s->id);
+        expired_arm |= s->priority==ARMED;
+        model_event_from(&model,id,"cancel",NULL,now,true);
+    }
+    if (expired_arm) save_priorities();
     for (size_t i=0;i<model.count;i++) {
         const Session *s=model.sessions+i;
-        if (!s->turn[0] || (s->state!=DONE && s->state!=ERROR_NEW)) continue;
+        if (!s->turn[0] || session_source(s->id)!=CODEX_SOURCE ||
+            (s->state!=DONE && s->state!=ERROR_NEW)) continue;
         int seconds=model.lights[s->state==DONE ? 2 : 3].seconds;
         if (now>=s->since+1000*seconds) read_at=now;
     }
@@ -276,6 +330,7 @@ static int64_t advance(void) {
     if (!simulated) sidebar_watch(desktop_priority(HELD),db,events[1]);
     render(now);
     if (reconnect_at<deadline) deadline=reconnect_at;
+    if (opencode_deadline<deadline) deadline=opencode_deadline;
     return deadline<read_at?deadline:read_at;
 }
 static void status(FILE *f,bool check_sidebar) {
@@ -290,7 +345,10 @@ static void status(FILE *f,bool check_sidebar) {
         fputc('}',f);
     }
     fprintf(f,"},\"sleeping\":%s,\"powerMonitoring\":%s,",truth(sleeping),truth(power_monitor));
-    fprintf(f,"\"deviceIssue\":\"%s\",",simulated?"":device_issue());
+    fprintf(f,"\"deviceIssue\":\"%s\",\"openCodeConnected\":%s,",simulated?"":device_issue(),
+        truth(opencode_seen && !sleeping && millis()-opencode_seen<OPENCODE_LEASE_MS));
+    fprintf(f,"\"agentLights\":{\"codex\":%s,\"opencode\":%s},",
+        truth(!(model.muted_sources & CODEX_SOURCE)),truth(!(model.muted_sources & OPENCODE_SOURCE)));
     const char *sidebar=sidebar_status();
     if (!sleeping && !simulated && !desktop_priority(HELD) &&
         (check_sidebar || desktop_priority(ARMED)) && !sidebar_permitted()) sidebar="denied";
@@ -298,7 +356,9 @@ static void status(FILE *f,bool check_sidebar) {
     for (size_t i=0;i<model.count;i++) {
         Session *s=model.sessions+i;
         fprintf(f,"%s{\"id\":\"%s\",\"state\":\"%s\"",i?",":"",s->id,states[s->state]);
-        if (s->priority==HELD?s->held_cli:s->cli) fputs(",\"client\":\"cli\"",f);
+        if (session_source(s->id)==OPENCODE_SOURCE)
+            fputs(",\"client\":\"opencode\"",f);
+        else if (s->priority==HELD?s->held_cli:s->cli) fputs(",\"client\":\"cli\"",f);
         if (s->priority!=NORMAL) fprintf(f,",\"priority\":\"%s\"",s->priority==HELD?"held":"armed");
         fputc('}',f);
     }
@@ -318,11 +378,43 @@ static void replay(const char *id,const char *state,const char *turn,bool cli,un
     receive_event(id,state,turn,millis()-age,cli);
 }
 
+static bool opencode_event(char *args) {
+    char *session=strsep(&args," ");
+    if (!args || strncmp(session,"ses_",4) || !valid_id(session) ||
+        strlen(session)>ID_LEN-(sizeof OPENCODE_PREFIX-1)) return false;
+    char id[ID_LEN+1];
+    snprintf(id,sizeof id,OPENCODE_PREFIX "%s",session);
+    char *state=strsep(&args," ");
+    if (args && !valid_id(args)) return false;
+    bool active=!strcmp(state,"running") || !strcmp(state,"waiting");
+    if (!active && strcmp(state,"done") && strcmp(state,"error") && strcmp(state,"cancel"))
+        return false;
+    int64_t now=millis();
+    opencode_seen=now;
+    if (!active) {
+        // Multiple TUIs can see the same event. Accept a verdict only for a live turn.
+        for (size_t i=0;i<model.count;i++) {
+            const Session *s=model.sessions+i;
+            if (!strcmp(s->id,id) && (s->state==RUNNING || s->state==WAITING) &&
+                (!args || !s->turn[0] || !strcmp(s->turn,args)))
+                return receive_event(id,state,args,now,true);
+        }
+        return true;
+    }
+    return receive_event(id,state,args,now,true);
+}
+
 static bool command(char *line,bool cli) {
     if (simulated && !strcmp(line,"mock-sleep")) {suspend_service();return true;}
     if (simulated && !strcmp(line,"mock-wake")) {wake_service();return true;}
     if (sleeping && strcmp(line,"stop")) return false;
     char *cursor=line,*op=strsep(&cursor," ");
+    if (!strcmp(op,"agent-lights") && cursor) return set_agent(cursor);
+    if (!strcmp(op,"opencode-heartbeat") && !cursor) {
+        opencode_seen=millis();
+        return true;
+    }
+    if (!strcmp(op,"opencode-event") && cursor) return opencode_event(cursor);
     if (!strcmp(op,"event") && cursor) {
         const char *id=strsep(&cursor," ");
         const char *state=strsep(&cursor," ");
@@ -496,6 +588,7 @@ static int serve(void) {
     int lock=open("lock",O_CREAT|O_RDWR|O_NOFOLLOW,0600);
     if (lock<0 || flock(lock,LOCK_EX|LOCK_NB)) return 1;
     load_settings();
+    load_agent_settings();
     load_priorities();
     queue=kqueue();
     listener=socket(AF_UNIX,SOCK_STREAM,0);

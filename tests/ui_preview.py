@@ -156,7 +156,7 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
 
 '''+s[b:]
     (out/'main.swift').write_text(s.replace('app.setActivationPolicy(.regular)','app.setActivationPolicy(.accessory)'))
-    subprocess.run(['swiftc','-DUI_TEST','ui/Client.swift','ui/Login.swift','ui/Controls.swift',out/'main.swift','-o',out/'test'],check=True)
+    subprocess.run(['swiftc','-DUI_TEST','ui/Client.swift','ui/Agents.swift','ui/Login.swift','ui/Controls.swift',out/'main.swift','-o',out/'test'],check=True)
     if not usb: subprocess.run([core,'start'],env=env,check=True)
     initial = status()
     assert not initial['preview'] and not initial['paused']

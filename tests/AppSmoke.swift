@@ -44,6 +44,16 @@ import Foundation
         let pinned = await status()
         precondition(done && pinned?.active=="pinned" && pinned?.sessions.first?.priority=="held")
         precondition(Session(id:"01234567890123456789",state:"idle").shortID=="01234567…56789")
+        let muted = await send("agent-lights opencode off")
+        let paused = await send("pause")
+        precondition(muted && paused)
+        let restarted: Snapshot? = await withCheckedContinuation { continuation in
+            Client.restartBackground { continuation.resume(returning:$0) }
+        }
+        precondition(restarted?.paused == true && restarted?.lights == lights)
+        precondition(restarted?.lightsEnabled(for: "opencode") == false)
+        precondition(restarted?.sidebarAccessGranted == true)
+        precondition(restarted?.sessions.first?.priority == "held")
         print("Swift settings ↔ bundled C service passed")
     }
 }

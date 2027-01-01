@@ -17,6 +17,10 @@ bool valid_id(const char *id) {
         strspn(id,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")==n;
 }
 
+enum AgentSource session_source(const char *id) {
+    return !strncmp(id,OPENCODE_PREFIX,sizeof OPENCODE_PREFIX-1) ? OPENCODE_SOURCE : CODEX_SOURCE;
+}
+
 static bool terminal(enum State s) {
     return s==DONE || s==EXTENDED || s==UNREAD || s==ERROR_NEW || s==ERROR_UNREAD;
 }
@@ -77,7 +81,8 @@ bool model_event_from(Model *m,const char *id,const char *name,const char *turn,
         } else m->count++;
     }
     // An interrupted extension stays in the list but never reclaims the LEDs.
-    if (next!=IDLE) {
+    bool muted=(m->muted_sources & session_source(id))!=0;
+    if (next!=IDLE && !muted) {
         for (size_t j=0;j<m->count;j++)
             if (j!=i && m->sessions[j].state==EXTENDED) m->sessions[j].state=UNREAD;
     }
@@ -91,7 +96,7 @@ bool model_event_from(Model *m,const char *id,const char *name,const char *turn,
         if (priority==ARMED) held_cli=cli;
         priority=HELD;
         next=IDLE;
-        m->demo=IDLE;
+        if (!muted) m->demo=IDLE;
     }
     *s=(Session){.state=next,.since=now,.priority=priority,.cli=cli,.held_cli=held_cli};
     strcpy(s->id,id);
@@ -140,8 +145,10 @@ static int index_of(enum State s) {
 enum State model_active(const Model *m) {
     enum State best=IDLE;
     for (size_t i=0;i<m->count;i++) {
-        if (m->sessions[i].priority==HELD) return PINNED;
-        enum State state=m->sessions[i].state;
+        const Session *s=m->sessions+i;
+        if (m->muted_sources & session_source(s->id)) continue;
+        if (s->priority==HELD) return PINNED;
+        enum State state=s->state;
         // An extension ranks below running. Plain unread rows are silent.
         if (state!=UNREAD && state>best) best=state;
     }
@@ -172,8 +179,9 @@ int64_t model_tick(Model *m,int64_t now) {
     Session *latest=NULL;
     for (size_t i=0;i<m->count;i++) {
         Session *s=m->sessions+i;
+        bool enabled=!(m->muted_sources & session_source(s->id));
         if (s->state==EXTENDED) {
-            latest=s;
+            if (enabled) latest=s;
             s->state=UNREAD;
             continue;
         }
@@ -183,7 +191,7 @@ int64_t model_tick(Model *m,int64_t now) {
             wake=earlier(wake,end);
             continue;
         }
-        if (s->state==DONE && (!latest || s->since>=latest->since)) latest=s;
+        if (enabled && s->state==DONE && (!latest || s->since>=latest->since)) latest=s;
         s->state=s->state==DONE ? UNREAD : ERROR_UNREAD;
     }
     // Only the last completion can continue, and only at the transition

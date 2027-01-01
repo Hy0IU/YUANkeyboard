@@ -21,12 +21,14 @@ private final class SettingsWindow: NSWindow {
 
 private enum Page: String, CaseIterable {
     case overview = "概览"
+    case agents = "Agent"
     case lights = "灯效"
     case sessions = "会话"
 
     var symbol: String {
         switch self {
         case .overview: "rectangle.grid.2x2"
+        case .agents: "terminal"
         case .lights: "lightbulb"
         case .sessions: "bubble.left.and.bubble.right"
         }
@@ -74,6 +76,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var firstStatus = true
     private var isRefreshing = false
     private var isBusy = false
+    private var sidebarAccessRequested = false
     private var isPreviewing = false
     private var previewTimer: Timer?
     private var previewSending = false
@@ -115,6 +118,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
             loginStatus = current
             if page == .overview { render() }
         }
+        if page == .agents || page == .sessions { refresh() }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -217,6 +221,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         refreshTitles()
         notice.stringValue = ""
         render(preserveScroll: false)
+        if destination == .agents { refresh() }
     }
 
     private func refreshTitles() {
@@ -235,13 +240,18 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
     @objc private func refresh() {
         guard !isRefreshing else { return }
         isRefreshing = true
-        Client.status(checkSidebar: page == .sessions) { [weak self] result in
+        let checkSidebar = page == .sessions || page == .agents
+        Client.status(checkSidebar: checkSidebar) { [weak self] result in
             guard let self else { return }
             let connectionChanged = (self.snapshot == nil) != (result == nil)
             let draftIsClean = self.draftLights == self.savedLights
             let changed = result != self.snapshot
             self.isRefreshing = false
             self.snapshot = result
+            if checkSidebar, result?.sidebarAccessGranted == true, self.sidebarAccessRequested {
+                self.sidebarAccessRequested = false
+                self.notice.stringValue = "辅助功能权限已生效。"
+            }
             self.refreshTitles()
             if self.isPreviewing && result?.preview != true && self.notice.stringValue.hasPrefix("正在预览") {
                 self.notice.stringValue = "预览已结束。"
@@ -294,6 +304,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let content: NSView
         switch page {
         case .overview: content = overview()
+        case .agents: content = agents()
         case .lights: content = lightSettings()
         case .sessions: content = sessions()
         }
@@ -442,36 +453,107 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
             deviceDetail = reason + "，后台会自动重试"
         default: deviceDetail = "连接 USB 后由后台自动识别"
         }
-        let eventDetail: String
-        if snapshot?.device == "sleeping" {
-            eventDetail = "唤醒后自动同步会话状态"
-        } else if let snapshot {
-            eventDetail = snapshot.source ? "正在监听本机 Codex Desktop 和 CLI 的会话" : "等待 Codex 会话目录就绪，后台会自动重试"
-        } else {
-            eventDetail = "启用后监听本机 Codex Desktop 和 CLI 的会话"
-        }
         let device = infoRow(symbol: "keyboard", title: deviceName, detail: deviceDetail)
         let serviceDetail = snapshot?.powerMonitoring == false
             ? "系统电源通知未就绪，后台会自动重试" : "关闭设置窗口后，后台继续运行"
         let service = infoRow(symbol: "bolt.horizontal.circle", title: serviceName,
                               detail: serviceDetail, controls: serviceButtons)
         let login = loginRow()
-        let source = infoRow(symbol: "terminal", title: "Codex 事件源", detail: eventDetail)
-        let content = stack(.vertical, 14, [
-            section("概览", detail: "查看 EM60 的连接、当前灯光与后台状态。"),
-            hero, device, service, login, source
-        ])
-        [hero, device, service, login, source].forEach { fullWidth($0, in: content) }
+        let rows = [hero, device, service, login]
+        let content = stack(.vertical, 14, [section("概览", detail: "查看 EM60 的连接、当前灯光与后台状态。")] + rows)
+        rows.forEach { fullWidth($0, in: content) }
         let footer = notice.stringValue.isEmpty ? nil : stack(.horizontal, 8, [notice, gap()])
         return scrollPage(content, footer: footer)
     }
 
-    private func infoRow(symbol: String, title: String, detail: String, controls: [NSView] = []) -> NSView {
+    private func agents() -> NSView {
+        let codexState: String
+        if snapshot?.source == true {
+            codexState = "会话监听就绪"
+        } else if snapshot?.device == "sleeping" {
+            codexState = "等待系统唤醒"
+        } else if AgentSoftware.codexInstalled {
+            codexState = snapshot == nil ? "已检测到 · 后台已停止" : "已检测到 · 等待会话目录"
+        } else {
+            codexState = "未检测到安装"
+        }
+        var codexControls: [NSView] = [agentLightButton("codex")]
+        if snapshot?.sidebar == "denied" {
+            codexControls.insert(sidebarAccessButton(), at: 0)
+        }
+        let codexDetail = snapshot?.sidebar == "denied"
+            ? "Desktop / CLI · \(codexState) · 侧边栏点击未授权"
+            : "Desktop / CLI · \(codexState)"
+        var rows = [
+            infoRow(symbol: "terminal", title: "Codex", detail: codexDetail, controls: codexControls,
+                    agentIcon: .codex),
+            openCodeRow()
+        ]
+        for agent in AgentSoftware.candidates where agent.commands.contains(where: AgentSoftware.hasCommand) {
+            rows.append(infoRow(symbol: "terminal", title: agent.name, detail: "已检测到 · 暂未适配灯效",
+                                agentIcon: agent.icon))
+        }
+        let hint = snapshot?.paused == true ? "全局灯效已暂停。可在「概览」恢复。"
+            : "查看连接状态，单独暂停或恢复每个 Agent 的灯效。"
+        let content = stack(.vertical, 12, [section("Agent", detail: hint)] + rows)
+        rows.forEach { fullWidth($0, in: content) }
+        let footer = notice.stringValue.isEmpty ? nil : stack(.horizontal, 8, [notice, gap()])
+        return scrollPage(content, footer: footer)
+    }
+
+    private func agentLightButton(_ agent: String) -> Button {
+        let enabled = snapshot?.lightsEnabled(for: agent) ?? true
+        let button = Button(enabled ? "暂停灯效" : "恢复灯效") { [weak self] in
+            self?.run("agent-lights \(agent) \(enabled ? "off" : "on")")
+        }
+        button.isEnabled = snapshot?.agentLights != nil
+        return button
+    }
+
+    private func openCodeRow() -> NSView {
+        let installed = OpenCodeIntegration.installed
+        let available = AgentSoftware.hasCommand("opencode")
+        let connected = snapshot?.openCodeConnected == true
+        let detail: String
+        if connected {
+            detail = installed ? "已连接 OpenCode 终端会话" : "终端仍在运行已加载的集成，请重新打开 OpenCode"
+        } else if installed {
+            detail = "集成已启用，等待打开 OpenCode 2.x 终端"
+        } else {
+            detail = available ? "已检测到 CLI，可启用 OpenCode 2.x 集成" : "未在本机检测到 opencode 命令"
+        }
+        let toggle = Button(installed ? "移除集成" : "启用集成") { [weak self] in
+            guard let self else { return }
+            do {
+                try OpenCodeIntegration.setEnabled(!installed)
+                self.notice.stringValue = installed ? "集成已移除，关闭并重新打开 OpenCode 后生效。"
+                    : "集成已启用，请关闭并重新打开 OpenCode。"
+            } catch {
+                self.notice.stringValue = "无法修改 OpenCode 集成，请检查插件目录。"
+            }
+            self.render()
+            self.refresh()
+        }
+        var controls: [NSView] = available || installed ? [toggle] : []
+        if installed || connected { controls.append(agentLightButton("opencode")) }
+        return infoRow(symbol: "terminal", title: "OpenCode CLI", detail: detail, controls: controls,
+                       agentIcon: .opencode)
+    }
+
+    private func infoRow(symbol: String, title: String, detail: String, controls: [NSView] = [],
+                         agentIcon: AgentIcon? = nil) -> NSView {
         let heading = stack(.vertical, 4, [
             label(title, weight: .semibold), label(detail, size: 12, color: .secondaryLabelColor)
         ])
-        let image = icon(symbol, color: accent, size: 17)
-        image.widthAnchor.constraint(equalToConstant: 25).isActive = true
+        let image: NSImageView
+        if let agentIcon {
+            image = AgentIconView(agentIcon)
+            image.heightAnchor.constraint(equalToConstant: 30).isActive = true
+            image.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        } else {
+            image = icon(symbol, color: accent, size: 17)
+            image.widthAnchor.constraint(equalToConstant: 25).isActive = true
+        }
         return card(stack(.horizontal, 11, [image, heading, gap()] + controls), padding: 13)
     }
 
@@ -707,14 +789,12 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
             rows.append(infoRow(symbol: "bubble.left.and.bubble.right", title: "暂无会话", detail: hint))
         }
         if snapshot?.sidebar == "denied" {
-            let settings = Button("请求授权") { [weak self] in
-                self?.run("request-sidebar-access")
-            }
             let open = Button("系统设置") {
                 NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
             }
             rows.append(infoRow(symbol: "hand.raised", title: "后台无法识别 Codex 侧边栏点击",
-                                detail: "yk-core 未获得辅助功能权限。在此页解除常亮无需授权。", controls: [settings, open]))
+                                detail: "yk-core 未获得辅助功能权限。在此页解除常亮无需授权。",
+                                controls: [sidebarAccessButton(), open]))
         } else if !held.isEmpty && snapshot?.sidebar == "unavailable" {
             rows.append(infoRow(symbol: "exclamationmark.circle", title: "暂时无法识别会话点击",
                                 detail: "可直接点击下方对应会话解除常亮。"))
@@ -728,11 +808,13 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
             title.maximumNumberOfLines = 1
             title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             title.toolTip = [titles[session.id], session.id].compactMap { $0 }.joined(separator: "\n")
-            let subtitle = locked
+            let taskSubtitle = locked
                 ? (session.state == "idle" ? "已完成 · 绿灯常亮" : "绿灯常亮 · 当前" + state.name)
                 : armed ? state.name + " · 完成后绿灯常亮" : state.name
-            let source = session.isCLI ? "CLI" : "桌面端"
-            let caption = label("\(source) · \(subtitle)", size: 12, color: locked ? .systemGreen : .secondaryLabelColor)
+            let muted = snapshot?.lightsEnabled(for: session.agentID) == false
+            let subtitle = muted && locked ? "保留常亮提醒 · 灯效已暂停"
+                : muted ? taskSubtitle + " · 灯效已暂停" : taskSubtitle
+            let caption = label("\(session.sourceLabel) · \(subtitle)", size: 12, color: locked ? .systemGreen : .secondaryLabelColor)
             caption.toolTip = session.id
             let summary = stack(.vertical, 4, [title, caption])
             summary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -789,6 +871,69 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         return scrollPage(content, footer: stack(.horizontal, 8, [notice, gap(), clearAll]))
     }
 
+    private func sidebarAccessButton() -> Button {
+        let button = Button(sidebarAccessRequested ? "重启并检查" : "请求授权") { [weak self] in
+            guard let self, !self.isBusy else { return }
+            if self.sidebarAccessRequested { self.restartSidebarAccessCheck() }
+            else { self.requestSidebarAccess() }
+        }
+        button.isEnabled = !isBusy
+        return button
+    }
+
+    private func renderSidebarAccess() {
+        if page == .agents || page == .sessions { render() }
+    }
+
+    private func requestSidebarAccess() {
+        isBusy = true
+        notice.stringValue = "正在请求辅助功能权限…"
+        renderSidebarAccess()
+        Client.command("request-sidebar-access") { [weak self] sent in
+            guard let self else { return }
+            self.isBusy = false
+            self.sidebarAccessRequested = true
+            let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+            let opened = NSWorkspace.shared.open(url)
+            if opened {
+                self.notice.stringValue = "在辅助功能中允许 YUANkeyboard，然后点击「重启并检查」。"
+            } else {
+                self.notice.stringValue = sent ? "授权请求已发送。授权后点击「重启并检查」。"
+                    : "请在系统设置的「辅助功能」中允许 YUANkeyboard。"
+            }
+            self.renderSidebarAccess()
+            self.refresh()
+        }
+    }
+
+    private func restartSidebarAccessCheck() {
+        isBusy = true
+        notice.stringValue = "正在重启后台并检查权限…"
+        renderSidebarAccess()
+        Client.restartBackground { [weak self] result in
+            guard let self else { return }
+            self.isBusy = false
+            if let result {
+                self.snapshot = result
+                self.sidebarAccessRequested = false
+                switch result.sidebar {
+                case "denied":
+                    self.notice.stringValue = "系统仍拒绝访问。请在辅助功能中移除旧条目，再添加当前应用。"
+                case "unavailable":
+                    self.notice.stringValue = "辅助功能权限已生效，Codex 侧边栏暂时无法监听。"
+                default:
+                    self.notice.stringValue = result.sidebarAccessGranted
+                        ? "辅助功能权限已生效。" : "后台已重启，正在检查权限。"
+                    self.sidebarAccessRequested = !result.sidebarAccessGranted
+                }
+            } else {
+                self.notice.stringValue = "后台重启失败，请在「概览」核对后台状态。"
+            }
+            self.renderSidebarAccess()
+            self.refresh()
+        }
+    }
+
     private func run(_ command: String) {
         guard !isBusy else { return }
         isBusy = true
@@ -799,7 +944,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
             self.isBusy = false
             self.notice.stringValue = success ? "" : "操作失败，请稍后重试。"
             if success && command == "cancelpreview" { self.isPreviewing = false }
-            if self.page == .overview { self.render() }
+            if self.page == .overview || self.page == .agents { self.render() }
             self.updateLightButtons()
             self.refresh()
         }

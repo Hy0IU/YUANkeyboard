@@ -54,6 +54,12 @@ enum LoginItem {
         }
     }
 
+    static func startRegisteredJob(bundle: URL) -> Bool {
+        guard let current = try? Data(contentsOf: file),
+              current == (try? configuration(bundle: bundle)) else { return false }
+        return (try? launchctl("kickstart",domain + "/" + label)) == true
+    }
+
     static func setEnabled(_ enabled: Bool) throws {
         if !enabled {
             if installed {

@@ -15,10 +15,17 @@ s=s[:a]+r'''
         firstStatus=false
         window.appearance = NSAppearance(named: .darkAqua)
         loginStatus = .notRegistered
-        for name in ["offline","overview","approval","enabled","lights","done","sessions","denied"] {
+        for name in ["offline","overview","approval","enabled","agents","agents-light","lights","done","sessions","denied"] {
+            let agentPage = name == "agents" || name == "agents-light"
+            window.appearance = NSAppearance(named: name == "agents-light" ? .aqua : .darkAqua)
             if name=="approval" { loginStatus = .requiresApproval }
             if name=="enabled" { loginStatus = .enabled }
             snapshot = name=="offline" ? nil : sample
+            if agentPage {
+                snapshot?.openCodeConnected = true
+                snapshot?.agentLights = ["codex": true, "opencode": true]
+                snapshot?.sidebar = "off"
+            }
             if name=="sessions" || name=="denied" {
                 snapshot?.active = "pinned"
                 snapshot?.sidebar = name=="denied" ? "denied" : "active"
@@ -32,7 +39,10 @@ s=s[:a]+r'''
                           "c":"整理应用设置页的反馈，检查长会话标题和不同窗口尺寸下的显示效果"]
             }
             sidebarStatus.stringValue = serviceName
-            page = ["sessions","denied"].contains(name) ? .sessions : ["lights","done"].contains(name) ? .lights : .overview
+            if agentPage { page = .agents }
+            else if ["sessions","denied"].contains(name) { page = .sessions }
+            else if ["lights","done"].contains(name) { page = .lights }
+            else { page = .overview }
             lightKey = name=="done" ? "done":"running"
             render()
             let view=window.contentView!
@@ -55,7 +65,8 @@ s=s[:a]+r'''
             let context = NSGraphicsContext(bitmapImageRep: rep)!
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = context
-            NSColor(white: 0.12, alpha: 1).setFill()
+            if name == "agents-light" { NSColor(white: 0.94, alpha: 1).setFill() }
+            else { NSColor(white: 0.12, alpha: 1).setFill() }
             view.bounds.fill()
             view.displayIgnoringOpacity(view.bounds, in: context)
             NSGraphicsContext.restoreGraphicsState()
@@ -70,6 +81,6 @@ s=s.replace('app.setActivationPolicy(.regular)','app.setActivationPolicy(.access
 app=out/'Snapshot.app'
 shutil.copytree('build/YUANkeyboard.app',app,dirs_exist_ok=True)
 binary=app/'Contents/MacOS/YUANkeyboard'
-subprocess.run(['swiftc','-DUI_TEST','ui/Client.swift','ui/Login.swift','ui/Controls.swift',out/'main.swift','-o',binary],check=True,timeout=45)
+subprocess.run(['swiftc','-DUI_TEST','ui/Client.swift','ui/Agents.swift','ui/Login.swift','ui/Controls.swift',out/'main.swift','-o',binary],check=True,timeout=45)
 subprocess.run(['codesign','--force','--sign','-',app],check=True)
 subprocess.run([binary],check=True,timeout=15)

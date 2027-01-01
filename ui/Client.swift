@@ -24,7 +24,12 @@ struct Session: Codable, Equatable {
     let state: String
     var priority: String? = nil
     var client: String? = nil
-    var isCLI: Bool { client == "cli" }
+    var isCLI: Bool { client == "cli" || client == "opencode" }
+    var agentID: String { client == "opencode" ? "opencode" : "codex" }
+    var sourceLabel: String {
+        if client == "opencode" { return "OpenCode CLI" }
+        return isCLI ? "Codex CLI" : "Codex Desktop"
+    }
     var shortID: String {
         id.count > 15 ? String(id.prefix(8)) + "…" + String(id.suffix(5)) : id
     }
@@ -40,6 +45,13 @@ struct Snapshot: Codable, Equatable {
     var sidebar: String? = nil
     var deviceIssue: String? = nil
     var powerMonitoring: Bool? = nil
+    var openCodeConnected: Bool? = nil
+    var agentLights: [String:Bool]? = nil
+
+    func lightsEnabled(for agent: String) -> Bool { agentLights?[agent] ?? true }
+    var sidebarAccessGranted: Bool {
+        device != "sleeping" && ["off", "active", "unavailable"].contains(sidebar ?? "")
+    }
 }
 
 // The helper handles the private socket and duplicate-process protection.
@@ -112,6 +124,46 @@ struct Snapshot: Codable, Equatable {
             let ok = invoke(line) != nil
             DispatchQueue.main.async { reply(ok) }
         }
+    }
+
+    static func restartBackground(_ reply: @escaping (Snapshot?) -> Void) {
+        queue.async {
+            let result = restartAndReadStatus()
+            DispatchQueue.main.async { reply(result) }
+        }
+    }
+
+    private nonisolated static func restartAndReadStatus() -> Snapshot? {
+        func readStatus() -> Snapshot? {
+            invoke("status-sidebar").flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) }
+        }
+        guard let previous = readStatus(), previous.device != "sleeping", !previous.preview,
+              invoke("stop") != nil else { return nil }
+        // The service replies before it closes its socket and releases the lock.
+        for _ in 0..<50 {
+            if invoke("status") == nil {
+                let customHome = ProcessInfo.processInfo.environment["YK_HOME"]
+                let launched = (customHome == nil || customHome == "") &&
+                    LoginItem.startRegisteredJob(bundle: Bundle.main.bundleURL)
+                if !launched && invoke("start") == nil { return nil }
+                var restorePause = previous.paused
+                for _ in 0..<50 {
+                    if let snapshot = readStatus() {
+                        if restorePause {
+                            guard invoke("pause") != nil else { return nil }
+                            restorePause = false
+                        } else if snapshot.sidebar != "connecting" &&
+                            (snapshot.source || snapshot.device == "ready") {
+                            return snapshot
+                        }
+                    }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                return readStatus()
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return nil
     }
     static func save(_ lights: [String:Light], _ reply: @escaping (Bool) -> Void) {
         let data = ["running","waiting","done","error"].compactMap { lights[$0]?.fields }

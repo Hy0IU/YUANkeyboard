@@ -4,8 +4,10 @@
 #include <stdint.h>
 #define MAX_SESSIONS 96
 #define ID_LEN 80
+#define OPENCODE_PREFIX "oc."
 enum State { IDLE, UNREAD, EXTENDED, RUNNING, DONE, ERROR_UNREAD, ERROR_NEW, WAITING, PINNED, STATE_COUNT };
 enum Priority { NORMAL, ARMED, HELD };
+enum AgentSource { CODEX_SOURCE=1, OPENCODE_SOURCE=2 };
 typedef struct { int hue, sat, brightness, speed, seconds, dim, idle_seconds; } Light;
 typedef struct {
     char id[ID_LEN+1], turn[ID_LEN+1];
@@ -20,6 +22,7 @@ typedef struct {
     Light lights[4], preview;
     enum State demo;
     int64_t started, extended;
+    unsigned muted_sources;
     bool paused;
 } Model;
 typedef struct { bool active, solid; int hue, sat, brightness, speed; } Output;
@@ -28,6 +31,7 @@ extern const char *const states[];
 extern const enum State keys[];
 void model_init(Model *m);
 bool valid_id(const char *id);
+enum AgentSource session_source(const char *id);
 bool model_event_from(Model *m, const char *id, const char *name, const char *turn, int64_t now, bool cli);
 static inline bool model_event(Model *m, const char *id, const char *name, const char *turn, int64_t now) {
     return model_event_from(m,id,name,turn,now,false);

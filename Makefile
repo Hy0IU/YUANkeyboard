@@ -27,6 +27,10 @@ app: build/yk-core build/YUANkeyboard $(ICON)
 	cp scripts/Info.plist $(APP)/Contents/Info.plist
 	rm -f $(APP)/Contents/Resources/AppIcon.icns
 	cp $(ICON) $(APP)/Contents/Resources/
+	mkdir -p $(APP)/Contents/Resources/AgentIcons
+	cp assets/agent-icons/*.png $(APP)/Contents/Resources/AgentIcons/
+	mkdir -p $(APP)/Contents/Resources/OpenCodeIntegration
+	cp integrations/opencode/index.js integrations/opencode/tui.js $(APP)/Contents/Resources/OpenCodeIntegration/
 	cp build/yk-core build/YUANkeyboard $(BIN)/
 	codesign --force --sign - --identifier app.yuankeyboard.core $(BIN)/yk-core
 	codesign --force --sign - $(APP)
@@ -48,6 +52,7 @@ test: build/yk-core build/test-power
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/integration.py build/yk-core
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/threads.py build/yk-core
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/cli.py build/yk-core
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/opencode.py build/yk-core
 
 build/read: em60-read.c em60-hid.h | build
 	clang $(CFLAGS) em60-read.c -framework CoreFoundation -framework IOKit -o $@
