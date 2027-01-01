@@ -23,6 +23,8 @@ struct Session: Codable, Equatable {
     let id: String
     let state: String
     var priority: String? = nil
+    var client: String? = nil
+    var isCLI: Bool { client == "cli" }
     var shortID: String {
         id.count > 15 ? String(id.prefix(8)) + "…" + String(id.suffix(5)) : id
     }

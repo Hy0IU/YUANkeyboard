@@ -93,7 +93,7 @@ static bool save_priorities(void) {
     bool ok=true;
     for (size_t i=0;i<model.count && ok;i++) {
         const Session *s=model.sessions+i;
-        if (s->priority==HELD) ok=dprintf(fd,"H %s\n",s->id)>0;
+        if (s->priority==HELD) ok=dprintf(fd,"%c %s\n",s->held_cli?'C':'H',s->id)>0;
         if (s->priority==ARMED) ok=dprintf(fd,"A %s %s\n",s->id,s->turn)>0;
     }
     if (ok) ok=!fsync(fd);
@@ -117,10 +117,10 @@ static void load_priorities(void) {
         char *turn=data+2;
         const char *id=strsep(&turn," ");
         if (turn && *turn && !valid_id(turn)) continue;
-        if ((data[0]!='H' && data[0]!='A') || data[1]!=' ' || !valid_id(id) ||
+        if ((data[0]!='H' && data[0]!='C' && data[0]!='A') || data[1]!=' ' || !valid_id(id) ||
             priority_for(id)!=NORMAL) continue;
         Session *s=model.sessions+model.count++;
-        *s=(Session){.priority=data[0]=='H'?HELD:ARMED};
+        *s=(Session){.priority=data[0]=='A'?ARMED:HELD,.held_cli=data[0]=='C',.cli=data[0]=='C'};
         strcpy(s->id,id);
         if (turn) strcpy(s->turn,turn);
     }
@@ -141,6 +141,23 @@ static bool priority_change(const char *id,enum Priority from,enum Priority to) 
     if (!model_priority(&model,id,from,to)) return false;
     if (save_priorities()) return true;
     model=before;
+    return false;
+}
+
+static bool desktop_priority(enum Priority priority) {
+    for (size_t i=0;i<model.count;i++) {
+        const Session *s=model.sessions+i;
+        if (s->priority==priority && !(priority==HELD?s->held_cli:s->cli)) return true;
+    }
+    return false;
+}
+
+static bool release_held(const char *id,bool cli) {
+    for (size_t i=0;i<model.count;i++) {
+        const Session *s=model.sessions+i;
+        if (s->priority==HELD && s->held_cli==cli && !strcmp(s->id,id))
+            return priority_change(id,HELD,NORMAL);
+    }
     return false;
 }
 
@@ -256,7 +273,7 @@ static int64_t advance(void) {
     }
     int64_t deadline=model_tick(&model,now);
     receipts(now);
-    if (!simulated) sidebar_watch(model_active(&model)==PINNED,db,events[1]);
+    if (!simulated) sidebar_watch(desktop_priority(HELD),db,events[1]);
     render(now);
     if (reconnect_at<deadline) deadline=reconnect_at;
     return deadline<read_at?deadline:read_at;
@@ -275,17 +292,13 @@ static void status(FILE *f) {
     fprintf(f,"},\"sleeping\":%s,\"powerMonitoring\":%s,",truth(sleeping),truth(power_monitor));
     fprintf(f,"\"deviceIssue\":\"%s\",",simulated?"":device_issue());
     const char *sidebar=sidebar_status();
-    if (!sleeping && !simulated && model_active(&model)!=PINNED) {
-        for (size_t i=0;i<model.count;i++) {
-            if (model.sessions[i].priority!=ARMED) continue;
-            if (!sidebar_permitted()) sidebar="denied";
-            break;
-        }
-    }
+    if (!sleeping && !simulated && !desktop_priority(HELD) &&
+        desktop_priority(ARMED) && !sidebar_permitted()) sidebar="denied";
     fprintf(f,"\"sidebar\":\"%s\",\"sessions\":[",sidebar);
     for (size_t i=0;i<model.count;i++) {
         Session *s=model.sessions+i;
         fprintf(f,"%s{\"id\":\"%s\",\"state\":\"%s\"",i?",":"",s->id,states[s->state]);
+        if (s->priority==HELD?s->held_cli:s->cli) fputs(",\"client\":\"cli\"",f);
         if (s->priority!=NORMAL) fprintf(f,",\"priority\":\"%s\"",s->priority==HELD?"held":"armed");
         fputc('}',f);
     }
@@ -295,17 +308,17 @@ static void status(FILE *f) {
 static void suspend_service(void);
 static void wake_service(void);
 
-static bool receive_event(const char *id,const char *state,const char *turn,int64_t when) {
+static bool receive_event(const char *id,const char *state,const char *turn,int64_t when,bool cli) {
     enum Priority before=priority_for(id);
-    if (!model_event(&model,id,state,turn,when)) return false;
+    if (!model_event_from(&model,id,state,turn,when,cli)) return false;
     return priority_for(id)==before || save_priorities();
 }
 
-static void replay(const char *id,const char *state,const char *turn,unsigned age) {
-    receive_event(id,state,turn,millis()-age);
+static void replay(const char *id,const char *state,const char *turn,bool cli,unsigned age) {
+    receive_event(id,state,turn,millis()-age,cli);
 }
 
-static bool command(char *line) {
+static bool command(char *line,bool cli) {
     if (simulated && !strcmp(line,"mock-sleep")) {suspend_service();return true;}
     if (simulated && !strcmp(line,"mock-wake")) {wake_service();return true;}
     if (sleeping && strcmp(line,"stop")) return false;
@@ -314,13 +327,14 @@ static bool command(char *line) {
         const char *id=strsep(&cursor," ");
         const char *state=strsep(&cursor," ");
         if (!state) return false;
-        return receive_event(id,state,cursor,millis());
+        return receive_event(id,state,cursor,millis(),cli);
     }
+    if (!strcmp(op,"confirm-cli") && cursor) return release_held(cursor,true);
     if (!strcmp(op,"arm") && cursor) return priority_change(cursor,NORMAL,ARMED);
     if (!strcmp(op,"disarm") && cursor) return priority_change(cursor,ARMED,NORMAL);
     if (simulated && !strcmp(op,"mock-click") && cursor) {
         char id[ID_LEN+1];
-        return sidebar_resolve(db,cursor,id) && priority_change(id,HELD,NORMAL);
+        return sidebar_resolve(db,cursor,id) && release_held(id,false);
     }
     if (!strcmp(op,"ack") && cursor) return model_ack(&model,cursor);
     if (!strcmp(op,"save") && cursor) return save_settings(cursor);
@@ -377,7 +391,7 @@ static void respond(int fd) {
         text[used-1]=0;
         if (!strcmp(text,"status")) status(f);
         else {
-            bool ok=command(text);
+            bool ok=command(text,false);
             if (!stopping) advance();
             else if (!simulated && !sleeping) ok=device_restore();
             fputs(ok?"OK\n":"ERR\n",f);
@@ -400,8 +414,9 @@ static void incoming(bool allow_hotplug) {
                 reconnect_delay=1000;
                 refresh_device();
             }
-            else if (!strncmp(partial,"event ",6)) command(partial);
-            else if (!strncmp(partial,"clicked ",8)) priority_change(partial+8,HELD,NORMAL);
+            else if (!strncmp(partial,"event ",6)) command(partial,false);
+            else if (!strncmp(partial,"cli-event ",10)) command(partial+4,true);
+            else if (!strncmp(partial,"clicked ",8)) release_held(partial+8,false);
         }
     }
 }

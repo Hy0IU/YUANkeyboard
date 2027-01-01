@@ -49,7 +49,7 @@ bool model_ack(Model *m,const char *id) {
     }
     return true;
 }
-bool model_event(Model *m,const char *id,const char *name,const char *turn,int64_t now) {
+bool model_event_from(Model *m,const char *id,const char *name,const char *turn,int64_t now,bool cli) {
     if (!valid_id(id) || (turn && !valid_id(turn))) return false;
     if (!strcmp(name,"ack")) return model_ack(m,id);
     enum State next;
@@ -84,12 +84,16 @@ bool model_event(Model *m,const char *id,const char *name,const char *turn,int64
     Session *s=m->sessions+i;
     if (priority==ARMED && (next==ERROR_NEW ||
         (turn && s->turn[0] && strcmp(turn,s->turn)))) priority=NORMAL;
+    // The client that completed a pinned turn determines how to clear it,
+    // even if a different client later resumes this thread.
+    bool held_cli=priority==HELD && s->held_cli;
     if (priority!=NORMAL && next==DONE) {
+        if (priority==ARMED) held_cli=cli;
         priority=HELD;
         next=IDLE;
         m->demo=IDLE;
     }
-    *s=(Session){.state=next,.since=now,.priority=priority};
+    *s=(Session){.state=next,.since=now,.priority=priority,.cli=cli,.held_cli=held_cli};
     strcpy(s->id,id);
     if (turn) strcpy(s->turn,turn);
     return true;

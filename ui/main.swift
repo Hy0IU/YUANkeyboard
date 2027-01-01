@@ -135,8 +135,15 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         sidebar.translatesAutoresizingMaskIntoConstraints = false
         sidebar.widthAnchor.constraint(equalToConstant: 186).isActive = true
 
-        let appIcon = Surface(accent.withAlphaComponent(0.18), stroke: accent.withAlphaComponent(0.28), radius: 8)
-        pin(icon("keyboard", color: accent, size: 16), in: appIcon, horizontal: 6, vertical: 6)
+        let appIcon = NSImageView()
+        let iconFile = Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String
+        appIcon.image = iconFile.flatMap { Bundle.main.url(forResource: $0, withExtension: nil) }
+            .flatMap { NSImage(contentsOf: $0) } ?? NSApp.applicationIconImage
+        appIcon.imageScaling = .scaleProportionallyUpOrDown
+        NSLayoutConstraint.activate([
+            appIcon.widthAnchor.constraint(equalToConstant: 34),
+            appIcon.heightAnchor.constraint(equalToConstant: 34)
+        ])
         let brand = stack(.vertical, 2, [
             label("YUANkeyboard", weight: .semibold),
             label("EM60 状态灯", size: 11, color: .secondaryLabelColor)
@@ -439,9 +446,9 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if snapshot?.device == "sleeping" {
             eventDetail = "唤醒后自动同步会话状态"
         } else if let snapshot {
-            eventDetail = snapshot.source ? "正在监听本机 Codex Desktop 的新事件" : "等待 Codex 会话目录就绪，后台会自动重试"
+            eventDetail = snapshot.source ? "正在监听本机 Codex Desktop 和 CLI 的会话" : "等待 Codex 会话目录就绪，后台会自动重试"
         } else {
-            eventDetail = "启用后从本机 Codex Desktop 读取会话状态和已读标记"
+            eventDetail = "启用后监听本机 Codex Desktop 和 CLI 的会话"
         }
         let device = infoRow(symbol: "keyboard", title: deviceName, detail: deviceDetail)
         let serviceDetail = snapshot?.powerMonitoring == false
@@ -693,7 +700,7 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let reminders = all.filter { isReminder($0.state) && $0.priority != "held" }.count
         let detail = held.isEmpty
             ? "开启「完成时常亮」后，本轮成功完成时绿灯将优先显示。"
-            : "在 Codex 侧边栏点击对应会话，即可解除该会话的绿灯。"
+            : "桌面端在 Codex 侧边栏点击对应会话，CLI 在下方点击「解除常亮」。"
         var rows: [NSView] = [section("会话", detail: detail)]
         if all.isEmpty {
             let hint = snapshot == nil ? "启用后台后即可查看会话。" : "收到 Codex 事件后，会话将在这里显示。"
@@ -721,7 +728,8 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
             let subtitle = locked
                 ? (session.state == "idle" ? "已完成 · 绿灯常亮" : "绿灯常亮 · 当前" + state.name)
                 : armed ? state.name + " · 完成后绿灯常亮" : state.name
-            let caption = label(subtitle, size: 12, color: locked ? .systemGreen : .secondaryLabelColor)
+            let source = session.isCLI ? "CLI" : "桌面端"
+            let caption = label("\(source) · \(subtitle)", size: 12, color: locked ? .systemGreen : .secondaryLabelColor)
             caption.toolTip = session.id
             let summary = stack(.vertical, 4, [title, caption])
             summary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -729,13 +737,21 @@ private final class Settings: NSObject, NSApplicationDelegate, NSWindowDelegate 
                              color: locked ? .systemGreen : state.tone, size: 17)
             image.widthAnchor.constraint(equalToConstant: 25).isActive = true
             var controls: [NSView] = []
-            if locked {
+            if locked && session.isCLI {
+                let confirm = Button("解除常亮") { [weak self] in
+                    self?.run("confirm-cli " + session.id)
+                }
+                confirm.toolTip = "只解除这条 CLI 会话的绿灯提醒"
+                controls.append(confirm)
+            } else if locked {
                 controls.append(label("在 Codex 中点击会话", size: 12, color: .secondaryLabelColor))
             } else if armed || session.state == "running" || session.state == "waiting" {
                 let pin = Button(armed ? "取消常亮" : "完成时常亮") { [weak self] in
                     self?.run((armed ? "disarm " : "arm ") + session.id)
                 }
-                pin.toolTip = "本轮完成后绿灯持续常亮，直到在 Codex 侧边栏点击对应会话。"
+                pin.toolTip = session.isCLI
+                    ? "本轮完成后绿灯持续常亮，直到在这里点击「解除常亮」。"
+                    : "本轮完成后绿灯持续常亮，直到在 Codex 侧边栏点击对应会话。"
                 controls.append(pin)
             }
             if !locked && !armed {

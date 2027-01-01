@@ -12,6 +12,7 @@ typedef struct {
     enum State state;
     int64_t since;
     enum Priority priority;
+    bool cli, held_cli;
 } Session;
 typedef struct {
     Session sessions[MAX_SESSIONS];
@@ -27,7 +28,10 @@ extern const char *const states[];
 extern const enum State keys[];
 void model_init(Model *m);
 bool valid_id(const char *id);
-bool model_event(Model *m, const char *id, const char *name, const char *turn, int64_t now);
+bool model_event_from(Model *m, const char *id, const char *name, const char *turn, int64_t now, bool cli);
+static inline bool model_event(Model *m, const char *id, const char *name, const char *turn, int64_t now) {
+    return model_event_from(m,id,name,turn,now,false);
+}
 bool model_priority(Model *m,const char *id,enum Priority expected,enum Priority next);
 bool model_ack(Model *m, const char *id);
 bool parse_lights(const char *input, Light *lights, int count);

@@ -14,12 +14,13 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { ID_MAX = 80, FILE_BUCKETS = 256, TEXT_CAP = 16384, MAX_STRING = 256 };
+enum { ID_MAX = 80, FILE_BUCKETS = 256, TEXT_CAP = 16384, MAX_STRING = 256, NESTED_CAP = 4096 };
 enum state { IDLE, RUNNING, WAITING, DONE, ERROR, CANCEL };
 
 struct question {
     struct question *next;
-    bool async;
+    bool async, single;
+    uint64_t remaining;
     char call[ID_MAX + 1];
 };
 
@@ -30,7 +31,7 @@ struct session {
     struct question *pending;
     uint64_t timestamp;
     enum state state, sent;
-    bool dirty, plan_mode;
+    bool dirty, plan_mode, cli;
 };
 
 struct rollout {
@@ -42,7 +43,7 @@ struct rollout {
     long born_nsec;
     off_t offset;
     bool baseline, ignored, skip_line, require_timestamp;
-    bool independent, recovering, partial_at_start;
+    bool independent, recovering, partial_at_start, cli, tui;
 };
 
 // FSEvents can defer an append notification until the writer closes its fd.
@@ -227,10 +228,16 @@ static void metadata(struct rollout *file, struct span type, struct span payload
     struct span originator = member(payload, "originator");
     struct span source = member(payload, "source");
     struct span thread_source = member(payload, "thread_source");
+    // Current TUI logs can report the same "vscode" source as Desktop.
+    // Legacy Rust clients used one originator for several front ends.
+    file->tui = string_is(originator, "codex-tui");
+    file->cli = file->tui || string_is(originator, "codex_exec") ||
+        (string_is(originator, "codex_cli_rs") &&
+         (string_is(source, "cli") || string_is(source, "exec")));
     // An independent desktop thread may have a parent turn. Internal workers
     // still use a structured source or a separate thread_source and stay out.
     file->independent = string_is(thread_source, "agent_created_thread");
-    if (!string_is(type, "session_meta") || !string_is(originator, "Codex Desktop") ||
+    if (!string_is(type, "session_meta") || (!file->cli && !string_is(originator, "Codex Desktop")) ||
         (source.begin && *source.begin == '{') ||
         (thread_source.begin && !literal(thread_source, "null") &&
          !string_is(thread_source, "user") && !file->independent) ||
@@ -259,23 +266,26 @@ static void clear_questions(struct session *s)
     }
 }
 
-static void ask(struct session *s, const char *call, bool async)
+static void ask(struct session *s, const char *call, bool async, uint64_t remaining)
 {
     for (struct question *q = s->pending; q; q = q->next)
         if (!strcmp(q->call, call)) return;
     struct question *q = malloc(sizeof *q);
     if (!q) return;
-    *q = (struct question){.next = s->pending, .async = async};
+    *q = (struct question){.next = s->pending, .async = async, .remaining = remaining,
+                           .single = remaining == 1};
     strcpy(q->call, call);
     s->pending = q;
     set_state(s, WAITING);
 }
 
-static void answer(struct session *s, const char *call, bool async)
+static void answer(struct session *s, const char *call, bool async, uint64_t answered)
 {
     for (struct question **link = &s->pending; *link; link = &(*link)->next) {
         struct question *q = *link;
         if (q->async != async || strcmp(q->call, call)) continue;
+        q->remaining &= ~answered;
+        if (q->remaining) return;
         *link = q->next;
         free(q);
         if (!s->pending) set_state(s, RUNNING);
@@ -283,15 +293,15 @@ static void answer(struct session *s, const char *call, bool async)
     }
 }
 
+#define QUESTIONS_PREFIX "\"{\\\"questions\\\""
 #define REPLY_TAG "<send_user_message_question_reply>"
 
-// Only the ASCII metadata prefix is needed. It contains one JSON string
-// inside another: message text -> questionItemId -> [tool, call_id, index].
-static struct span unquote(struct span string, char out[MAX_STRING])
+// Message text contains another JSON string: questionItemId -> [tool, call_id, index].
+static struct span unquote(struct span string, char *out, size_t cap)
 {
     if (!string.begin || *string.begin != '"') return (struct span){0};
     char *dst = out;
-    for (const char *p = string.begin + 1; p < string.end - 1 && dst < out + MAX_STRING; p++) {
+    for (const char *p = string.begin + 1; p < string.end - 1 && dst < out + cap; p++) {
         if (*p != '\\') { *dst++ = *p; continue; }
         if (++p >= string.end - 1) break;
         if (*p == 'n' || *p == 'r' || *p == 't') *dst++ = ' ';
@@ -301,20 +311,34 @@ static struct span unquote(struct span string, char out[MAX_STRING])
     return (struct span){out, dst};
 }
 
-static bool reply_call(struct span text, char call[ID_MAX + 1])
+// TUI can send a separate user message per question, in any order.
+// Fall back to matching the call alone when the list is unavailable.
+static uint64_t question_mask(struct span args)
 {
-    if (!text.begin || text.end - text.begin < (ptrdiff_t)sizeof REPLY_TAG ||
-        memcmp(text.begin, "\"" REPLY_TAG, sizeof REPLY_TAG)) return false;
-    char body[MAX_STRING], tuple[MAX_STRING];
-    struct span msg = unquote(text, body);
-    if (!msg.begin || msg.end - msg.begin < (ptrdiff_t)sizeof REPLY_TAG) return false;
-    const char *p = skip_space(msg.begin + sizeof REPLY_TAG - 1, msg.end);
-    if (p == msg.end || *p++ != '[') return false;
-    // Desktop submits all questions from a call together, with the same call ID.
-    struct span first = {skip_space(p, msg.end), msg.end};
-    struct span id = unquote(member(first, "questionItemId"), tuple);
+    char body[NESTED_CAP];
+    if (args.begin && *args.begin == '"') args = unquote(args, body, sizeof body);
+    struct span list = member(args, "questions");
+    if (!list.begin || *list.begin != '[') return 0;
+    uint64_t mask = 0;
+    const char *p = skip_space(list.begin + 1, list.end);
+    while (p < list.end && *p == '{') {
+        if (mask == UINT64_MAX) return 0;
+        const char *end = skip_value(p, list.end);
+        if (!end) return 0;
+        mask = (mask << 1) | 1;
+        p = skip_space(end, list.end);
+        if (p == list.end || *p != ',') break;
+        p = skip_space(p + 1, list.end);
+    }
+    return p < list.end && *p == ']' ? mask : 0;
+}
+
+static bool reply_call(struct span item, char call[ID_MAX + 1], uint64_t *bit)
+{
+    char tuple[MAX_STRING];
+    struct span id = unquote(member(item, "questionItemId"), tuple, sizeof tuple);
     if (!id.begin || id.begin == id.end || *id.begin != '[') return false;
-    p = skip_space(id.begin + 1, id.end);
+    const char *p = skip_space(id.begin + 1, id.end);
     const char *end = skip_value(p, id.end);
     if (!end || !string_is((struct span){p, end}, "request_user_input_async")) return false;
     p = skip_space(end, id.end);
@@ -326,9 +350,34 @@ static bool reply_call(struct span text, char call[ID_MAX + 1])
     if (p == id.end || *p++ != ',') return false;
     p = skip_space(p, id.end);
     if (p == id.end || *p < '0' || *p > '9') return false;
-    while (p < id.end && *p >= '0' && *p <= '9') p++;
+    unsigned index = 0;
+    while (p < id.end && *p >= '0' && *p <= '9') {
+        index = index * 10 + (*p++ - '0');
+        if (index >= 64) return false;
+    }
+    *bit = UINT64_C(1) << index;
     p = skip_space(p, id.end);
     return p < id.end && *p++ == ']' && skip_space(p, id.end) == id.end;
+}
+
+static void receive_text(struct session *s, struct span text)
+{
+    if (!text.begin || text.end - text.begin < (ptrdiff_t)sizeof REPLY_TAG ||
+        memcmp(text.begin, "\"" REPLY_TAG, sizeof REPLY_TAG)) return;
+    char body[NESTED_CAP];
+    struct span msg = unquote(text, body, sizeof body);
+    const char *p = skip_space(msg.begin + sizeof REPLY_TAG - 1, msg.end);
+    if (p == msg.end || *p++ != '[') return;
+    while ((p = skip_space(p, msg.end)) < msg.end && *p == '{') {
+        char call[ID_MAX + 1];
+        uint64_t bit;
+        if (reply_call((struct span){p, msg.end}, call, &bit)) answer(s, call, true, bit);
+        if (!s->pending || !s->cli) break;
+        const char *end = skip_value(p, msg.end);
+        if (!end) break;
+        p = skip_space(end, msg.end);
+        if (p == msg.end || *p++ != ',') break;
+    }
 }
 
 static void receive_replies(struct session *s, struct span content)
@@ -339,31 +388,60 @@ static void receive_replies(struct session *s, struct span content)
         const char *end = skip_value(p, content.end);
         if (!end) return;
         struct span part = {p, end};
-        char call[ID_MAX + 1];
-        if (string_is(member(part, "type"), "input_text") &&
-            reply_call(member(part, "text"), call)) answer(s, call, true);
+        if (string_is(member(part, "type"), "input_text"))
+            receive_text(s, member(part, "text"));
         p = skip_space(end, content.end);
         if (p == content.end || *p++ != ',') return;
     }
 }
 
+static struct span only_item(struct span list)
+{
+    if (!list.begin || *list.begin != '[') return (struct span){0};
+    const char *p = skip_space(list.begin + 1, list.end);
+    const char *end = skip_value(p, list.end);
+    if (!end || skip_space(end, list.end) != list.end - 1) return (struct span){0};
+    return (struct span){p, end};
+}
+
+// Skipping a TUI prompt may leave only a normal user message, without a
+// questionItemId. Infer dismissal only for one originally single-question
+// call. Never treat an unmatched structured reply as free text.
+static bool tui_followup(const struct session *s, struct span payload)
+{
+    const struct question *q = s->pending;
+    if (!s->owner || !s->owner->tui || !s->turn[0] || q->next || !q->async || !q->single)
+        return false;
+    struct span meta = member(payload, "internal_chat_message_metadata_passthrough");
+    if (!string_is(member(meta, "turn_id"), s->turn) ||
+        !string_is(only_item(member(meta, "content_item_kinds")), "user.text")) return false;
+    struct span part = only_item(member(payload, "content"));
+    struct span text = member(part, "text");
+    if (!string_is(member(part, "type"), "input_text") || !text.begin || *text.begin != '"')
+        return false;
+    const char *p = skip_space(text.begin + 1, text.end - 1);
+    return p < text.end - 1 && *p != '<';
+}
+
 static void response(struct session *s, struct span payload, struct span kind)
 {
     if (string_is(kind, "message")) {
-        if (s->pending && string_is(member(payload, "role"), "user"))
-            receive_replies(s, member(payload, "content"));
+        if (s->pending && string_is(member(payload, "role"), "user")) {
+            if (tui_followup(s, payload)) answer(s, s->pending->call, true, UINT64_MAX);
+            else receive_replies(s, member(payload, "content"));
+        }
         return;
     }
     char call[ID_MAX + 1];
     if (!read_id(member(payload, "call_id"), call)) return;
     if (string_is(kind, "function_call_output")) {
         // Async output is a delivery receipt. Only explicit rejection clears it.
-        answer(s, call, false);
+        answer(s, call, false, UINT64_MAX);
         if (s->pending) {
             char buffer[MAX_STRING];
             struct span output = member(payload, "output");
-            if (output.begin && *output.begin == '"') output = unquote(output, buffer);
-            if (literal(member(output, "accepted"), "false")) answer(s, call, true);
+            if (output.begin && *output.begin == '"') output = unquote(output, buffer, sizeof buffer);
+            if (literal(member(output, "accepted"), "false")) answer(s, call, true, UINT64_MAX);
         }
         return;
     }
@@ -373,8 +451,9 @@ static void response(struct session *s, struct span payload, struct span kind)
         !string_is(ns, "functions")) return;
     struct span name = member(payload, "name");
     if (string_is(name, "request_user_input_async")) {
-        if (!string_is(member(payload, "status"), "failed")) ask(s, call, true);
-    } else if (s->plan_mode && string_is(name, "request_user_input")) ask(s, call, false);
+        if (!string_is(member(payload, "status"), "failed"))
+            ask(s, call, true, s->cli ? question_mask(member(payload, "arguments")) : 0);
+    } else if (s->plan_mode && string_is(name, "request_user_input")) ask(s, call, false, 0);
 }
 
 static void consume_line(struct rollout *file, const char *line, size_t len, bool header)
@@ -406,6 +485,7 @@ static void consume_line(struct rollout *file, const char *line, size_t len, boo
     if (string_is(type, "response_item")) {
         // A fresh async question can precede the first item_completed after startup.
         if (!file->recovering && s->state == IDLE && stamp && string_is(kind, "function_call")) {
+            s->cli = file->cli;
             response(s, payload, kind);
             if (s->pending) {
                 s->turn[0] = 0;
@@ -448,6 +528,7 @@ static void consume_line(struct rollout *file, const char *line, size_t len, boo
         s->sent = IDLE;
         s->dirty = true;
         s->owner = file;
+        s->cli = file->cli;
         strcpy(s->turn, turn);
         clear_questions(s);
         s->plan_mode = string_is(member(payload, "collaboration_mode_kind"), "plan");
@@ -474,17 +555,45 @@ static void consume_line(struct rollout *file, const char *line, size_t len, boo
         char call[ID_MAX + 1];
         if (!read_id(member(payload, "call_id"), call))
             read_id(member(payload, "item_id"), call);
-        ask(s, call, false);
+        ask(s, call, false, 0);
         return;
     } else {
         return;
     }
     if (s->state >= DONE && !strcmp(turn, s->turn)) return;
+    if (!s->owner) s->cli = file->cli;
     s->owner = NULL;
     strcpy(s->turn, turn);
     clear_questions(s);
     if (stamp) s->timestamp = stamp;
     set_state(s, next);
+}
+
+// Both the question list and replies are JSON inside JSON strings. Shorten
+// nested text without losing delimiters, indices or a trailing questionItemId.
+struct nested_string {
+    size_t limit, start;
+    unsigned slashes;
+    bool omitted;
+};
+
+static size_t compact_nested(struct nested_string *n, char *line, size_t used, char c)
+{
+    // A delimiter has one backslash plus zero or more twice-escaped pairs.
+    if (c == '"' && n->slashes % 4 == 1) {
+        if (n->omitted) {
+            used = n->start;
+            memcpy(line + used, "~\\\"", 3);
+            used += 3;
+            n->omitted = false;
+        }
+        n->start = n->start ? 0 : used;
+    } else if (n->start && used - n->start > n->limit) {
+        n->omitted = true;
+        used = n->start;
+    }
+    n->slashes = c == '\\' ? n->slashes + 1 : 0;
+    return used;
 }
 
 /* An irrelevant large JSON string (e.g. tool output) need not consume storage.
@@ -494,6 +603,7 @@ static off_t read_lines(struct rollout *file, int fd, off_t position, off_t size
     char input[TEXT_CAP], line[TEXT_CAP];
     size_t used = 0, string_start = 0;
     bool in_string = false, escaped = false, elided = false, overflow = file->skip_line;
+    struct nested_string nested = {0};
     off_t complete = position;
 
     while (position < size) {
@@ -529,22 +639,30 @@ static off_t read_lines(struct rollout *file, int fd, off_t position, off_t size
                     in_string = elided = false;
                 } else if (elided) {
                     escaped = !escaped && character == '\\';
-                } else if (used - string_start > MAX_STRING) {
-                    if (!memcmp(line + string_start, "\"" REPLY_TAG, sizeof REPLY_TAG)) {
-                        // Keep the first item's ID even for arbitrarily long replies.
-                        used = string_start + MAX_STRING;
-                        while (line[used - 1] == '\\') used--;
-                    } else {
-                        used = string_start;
-                        memcpy(line + used, "\"~", 2);
-                        used += 2;
-                    }
-                    elided = true;
-                    escaped = !escaped && character == '\\';
                 } else {
+                    size_t length = used - string_start;
+                    if (length == sizeof REPLY_TAG &&
+                        !memcmp(line + string_start, "\"" REPLY_TAG, sizeof REPLY_TAG))
+                        nested.limit = MAX_STRING;
+                    if (length == sizeof QUESTIONS_PREFIX - 1 && file->cli &&
+                        !memcmp(line + string_start, QUESTIONS_PREFIX, length))
+                        nested.limit = 32;
+                    if (nested.limit) used = compact_nested(&nested, line, used, character);
+                    if (used - string_start > (nested.limit ? NESTED_CAP : MAX_STRING)) {
+                        if (nested.limit) {
+                            used = string_start + NESTED_CAP;
+                            while (line[used - 1] == '\\') used--;
+                        } else {
+                            used = string_start;
+                            memcpy(line + used, "\"~", 2);
+                            used += 2;
+                        }
+                        elided = true;
+                    }
                     escaped = !escaped && character == '\\';
                 }
             } else if (character == '"') {
+                nested = (struct nested_string){0};
                 string_start = used - 1;
                 in_string = true;
             }
@@ -797,13 +915,14 @@ static void flush(void *unused)
         bool has_turn = s->state != CANCEL && s->turn[0];
         if (watch.replay) {
             bool timed = s->state == DONE || s->state == ERROR;
-            watch.replay(s->id, names[s->state], has_turn ? s->turn : NULL,
+            watch.replay(s->id, names[s->state], has_turn ? s->turn : NULL, s->cli,
                          timed ? elapsed_ms(s->timestamp) : 0);
             s->dirty = false;
             s->sent = s->state;
             continue;
         }
-        int len = snprintf(buffer, sizeof buffer, "event %s %s%s%s\n", s->id, names[s->state],
+        int len = snprintf(buffer, sizeof buffer, "%sevent %s %s%s%s\n", s->cli ? "cli-" : "",
+                           s->id, names[s->state],
                            has_turn ? " " : "", has_turn ? s->turn : "");
         ssize_t written;
         do {

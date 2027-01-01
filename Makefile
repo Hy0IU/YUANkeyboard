@@ -1,4 +1,5 @@
 APP := build/YUANkeyboard.app
+ICON := build/YUANkeyboardLight.icns
 AGENT := app.yuankeyboard.background.plist
 BIN := $(APP)/Contents/MacOS
 CFLAGS := -Os -Wall -Wextra -Werror -fblocks
@@ -14,21 +15,23 @@ build/yk-core: core/*.c core/*.h | build
 build/YUANkeyboard: ui/*.swift | build
 	swiftc -Osize ui/*.swift -o $@
 
-build/AppIcon.icns: scripts/icon.swift | build
-	mkdir -p build/AppIcon.iconset
-	swift scripts/icon.swift build/AppIcon.iconset
-	iconutil -c icns build/AppIcon.iconset -o $@
+$(ICON): scripts/icon.swift scripts/yuankeyboard-light.svg | build
+	mkdir -p $(@:.icns=.iconset)
+	swift scripts/icon.swift scripts/yuankeyboard-light.svg $(@:.icns=.iconset)
+	iconutil -c icns $(@:.icns=.iconset) -o $@
 
-app: build/yk-core build/YUANkeyboard build/AppIcon.icns
+app: build/yk-core build/YUANkeyboard $(ICON)
 	mkdir -p $(BIN) $(APP)/Contents/Resources $(APP)/Contents/Library/LaunchAgents
 	plutil -lint scripts/$(AGENT)
 	cp scripts/$(AGENT) $(APP)/Contents/Library/LaunchAgents/
 	cp scripts/Info.plist $(APP)/Contents/Info.plist
-	cp build/AppIcon.icns $(APP)/Contents/Resources/
+	rm -f $(APP)/Contents/Resources/AppIcon.icns
+	cp $(ICON) $(APP)/Contents/Resources/
 	cp build/yk-core build/YUANkeyboard $(BIN)/
 	codesign --force --sign - --identifier app.yuankeyboard.core $(BIN)/yk-core
 	codesign --force --sign - $(APP)
 	codesign --verify --deep --strict $(APP)
+	touch $(APP)
 
 build/test-power: tests/power.c core/*.c core/*.h | build
 	clang $(CFLAGS) tests/power.c core/state.c core/device.c core/sidebar.c core/codex.c $(FRAMEWORKS) -o $@
@@ -44,6 +47,7 @@ test: build/yk-core build/test-power
 	python3 tests/codex.py
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/integration.py build/yk-core
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/threads.py build/yk-core
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/cli.py build/yk-core
 
 build/read: em60-read.c em60-hid.h | build
 	clang $(CFLAGS) em60-read.c -framework CoreFoundation -framework IOKit -o $@
